@@ -740,9 +740,12 @@ class DingDingAPI:
     async def get_latest_event_snapshot(
         self, uid: str, event_type: str = "1"
     ) -> Optional[dict]:
-        """获取指定设备最新抓拍图（优先 v1/api/user/device/event/new，其次设备实时 img）
+        """获取指定设备最新可用抓拍图（带历史回溯）
 
-        event_type 需按设备类型传入（见 get_device_event_type），门锁/可视门锁为 "6"。
+        背景：`v1/api/user/device/event/new` 只返回最近 3 条事件且不带按 type 过滤，
+        开锁/事件推送（type 6）通常没有 `img`，连续几条无图事件就会把带图事件挤出前 3，
+        导致拿永远拿不到旧图。官方 App 消息页使用 `v1/api/user/app/event/time/stamp`
+        拉取时间范围内的事件列表（顶层 `data`），这里优先从该接口按 `uid` 筛选最新带图事件。
         """
         if not self.token:
             if not await self.login():
@@ -758,62 +761,96 @@ class DingDingAPI:
             "Token": self.token,
         }
 
-        # 1. 调用新版事件接口 POST v1/api/user/device/event/new（按时间倒序返回最新事件抓拍）
-        new_event_url = f"{self.api_host}v1/api/user/device/event/new"
-        for attempt in range(2):
+        def _candidates_from(items) -> list:
+            if not isinstance(items, list):
+                return []
+            result = []
+            for item in items:
+                if not isinstance(item, dict) or item.get("uid") not in (None, uid):
+                    continue
+                img_url = decode_image_url(item.get("img"))
+                if not img_url:
+                    continue
+                ts = item.get("time_stamp")
+                ts_str = (
+                    time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+                    if isinstance(ts, (int, float)) and ts > 0
+                    else item.get("time")
+                )
+                result.append(
+                    {
+                        "img_url": img_url,
+                        "time": ts_str,
+                        "type": item.get("type"),
+                        "event_guid": item.get("event_guid"),
+                    }
+                )
+            return result
+
+        # 1. 官方消息页历史事件接口（范围查询，不按前 3 条截断）
+        hist_url = f"{self.api_host}v1/api/user/app/event/time/stamp"
+        now_ts = int(time.time())
+        for window in (7 * 86400, 30 * 86400):
             try:
                 async with session.post(
-                    new_event_url,
+                    hist_url,
                     headers=headers,
-                    json={"uuid": uid, "type": event_type},
+                    json={
+                        "raw_time": 0,
+                        "start_time": now_ts - window,
+                        "end_time": now_ts,
+                        "page": 0,
+                        "page_number": 50,
+                    },
                     timeout=aiohttp.ClientTimeout(total=8),
                 ) as resp:
-                    response_text = await resp.text()
                     if 200 <= resp.status < 300:
-                        result = json.loads(response_text)
+                        result = json.loads(await resp.text())
                         if isinstance(result, dict):
-                            if result.get("message") == "no token" and attempt == 0:
+                            if result.get("message") == "no token":
                                 if await self.login():
                                     headers["Token"] = self.token
                                     continue
-                            rd = result.get("resultData")
-                            event_list = (rd.get("eventList") or []) if isinstance(rd, dict) else []
-                            candidates = []
-                            for item in event_list:
-                                if not isinstance(item, dict):
-                                    continue
-                                img_url = decode_image_url(item.get("img"))
-                                if not img_url:
-                                    continue
-                                ts = item.get("time_stamp")
-                                ts_str = (
-                                    time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
-                                    if isinstance(ts, (int, float)) and ts > 0
-                                    else item.get("time")
-                                )
-                                candidates.append(
-                                    {
-                                        "img_url": img_url,
-                                        "time": ts_str,
-                                        "type": item.get("type"),
-                                        "event_guid": item.get("event_guid"),
-                                    }
+                            candidates = _candidates_from(result.get("data"))
+                            if not candidates:
+                                candidates = _candidates_from(
+                                    (result.get("resultData") or {}).get("data")
+                                    if isinstance(result.get("resultData"), dict)
+                                    else None
                                 )
                             if candidates:
                                 first = dict(candidates[0])
                                 first["candidates"] = candidates[:8]
                                 return first
                         break
-                    if resp.status in (400, 401) and attempt == 0:
-                        if await self.login():
-                            headers["Token"] = self.token
-                            continue
-                    break
+                    _LOGGER.debug("event/time/stamp 返回 HTTP %s", resp.status)
             except Exception as err:
-                _LOGGER.warning("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
+                _LOGGER.warning("调用 event/time/stamp 获取设备 %s 历史抓拍异常: %s", uid, err)
                 break
 
-        # 2. 兜底：拉取设备列表中的实时 img 字段
+        # 2. 旧接口兜底：最近几条事件（eventList 不筛选 uid，兼容该接口只返回本设备的情况）
+        new_event_url = f"{self.api_host}v1/api/user/device/event/new"
+        try:
+            async with session.post(
+                new_event_url,
+                headers=headers,
+                json={"uuid": uid, "type": event_type},
+                timeout=aiohttp.ClientTimeout(total=6),
+            ) as resp:
+                if 200 <= resp.status < 300:
+                    result = json.loads(await resp.text())
+                    if isinstance(result, dict):
+                        rd = result.get("resultData")
+                        event_list = (rd.get("eventList") or []) if isinstance(rd, dict) else []
+                        candidates = _candidates_from(event_list)
+                        if candidates:
+                            first = dict(candidates[0])
+                            first["candidates"] = candidates[:5]
+                            return first
+        except Exception as err:
+            _LOGGER.warning("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
+
+        # 3. 兜底：设备列表的 img 字段
         try:
             devices = await asyncio.wait_for(self.get_device_list(), timeout=10)
             for dev in devices:

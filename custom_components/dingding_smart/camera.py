@@ -195,7 +195,15 @@ class DingDingCamera(DingDingEntity, Camera):
         self._active_streams += 1
         self._touch_viewer()
         if self._last_image is None:
-            await self._async_safe_refresh("live_stream_init", timeout=8.0)
+            await self._async_safe_refresh("live_stream_init", timeout=6.0)
+        if self._last_image is None:
+            try:
+                disk_img = await asyncio.wait_for(
+                    self.hass.async_add_executor_job(self._read_disk_snapshot), timeout=1.0
+                )
+                self._last_image = disk_img or self._get_placeholder_image()
+            except Exception:  # noqa: BLE001
+                self._last_image = self._get_placeholder_image()
         try:
             while True:
                 frame = self._last_image
