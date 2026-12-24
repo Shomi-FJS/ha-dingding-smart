@@ -117,7 +117,7 @@ class DingDingCamera(DingDingEntity, Camera):
             self.hass.bus.async_listen(EVENT_ALARM, self._handle_snapshot_event)
         )
         # 启动后异步预加载最新抓拍图
-        self.hass.async_create_task(self._async_refresh_snapshot(source="init"))
+        self.hass.async_create_task(self._async_safe_refresh("init", timeout=15.0))
 
     async def async_will_remove_from_hass(self) -> None:
         """实体移除时停止轮询"""
@@ -142,14 +142,32 @@ class DingDingCamera(DingDingEntity, Camera):
                 or (time.monotonic() - self._last_viewer_activity) <= LIVE_IDLE_GRACE
             ):
                 try:
-                    await self._async_refresh_snapshot(
-                        source="live_poll", force_content_check=True
+                    await self._async_safe_refresh(
+                        "live_poll", force_content_check=True, timeout=12.0
                     )
                 except Exception as err:  # noqa: BLE001
                     _LOGGER.debug("门铃 %s 实时抓拍轮询失败: %s", self._name, err)
                 await asyncio.sleep(LIVE_POLL_INTERVAL)
         finally:
             self._poll_task = None
+
+    async def _async_safe_refresh(
+        self,
+        source: str,
+        force_content_check: bool = True,
+        timeout: float = 12.0,
+    ) -> Optional[bytes]:
+        """带超时与异常兜底的刷新，保证任何失败都退回已有缓存图"""
+        try:
+            return await asyncio.wait_for(
+                self._async_refresh_snapshot(
+                    source=source, force_content_check=force_content_check
+                ),
+                timeout=timeout,
+            )
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("门铃 %s 刷新抓拍失败 (%s): %s", self._name, source, err)
+            return self._last_image
 
     async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse:
         """HA 原生 MJPEG 流接口：有新抓拍立刻推送，无更新时每秒续一帧保持连接
@@ -170,7 +188,7 @@ class DingDingCamera(DingDingEntity, Camera):
         self._active_streams += 1
         self._touch_viewer()
         if self._last_image is None:
-            await self._async_refresh_snapshot(source="live_stream_init")
+            await self._async_safe_refresh("live_stream_init", timeout=8.0)
         try:
             while True:
                 frame = self._last_image
@@ -187,8 +205,9 @@ class DingDingCamera(DingDingEntity, Camera):
                     pass
                 self._frame_event.clear()
                 self._last_viewer_activity = time.monotonic()
-        except (ConnectionResetError, ConnectionAbortedError, RuntimeError):
-            pass
+        except Exception as err:  # noqa: BLE001
+            # 客户端断开连接或网络中断都属于正常结束，不向 HA 抛异常
+            _LOGGER.debug("门铃 %s MJPEG 流结束: %s", self._name, err)
         finally:
             self._active_streams = max(0, self._active_streams - 1)
             self._last_viewer_activity = time.monotonic()
@@ -211,23 +230,26 @@ class DingDingCamera(DingDingEntity, Camera):
         self, direct_url: str = "", source: str = "event"
     ) -> None:
         """事件触发时优先拉取推送直链，并延迟补拉云端最新抓拍（应对门锁异步上传 OSS 延迟）"""
-        prev_version = self._image_version
-        if direct_url:
-            ok = await self._async_download_and_cache(
-                direct_url,
-                snapshot_time=datetime.now().isoformat(),
-                source=f"{source}_push",
-                force=True,
-            )
-            if ok and self._image_version != prev_version:
-                return
+        try:
+            prev_version = self._image_version
+            if direct_url:
+                ok = await self._async_download_and_cache(
+                    direct_url,
+                    snapshot_time=datetime.now().isoformat(),
+                    source=f"{source}_push",
+                    force=True,
+                )
+                if ok and self._image_version != prev_version:
+                    return
 
-        # 门锁上传抓拍到 OSS 可能有 2~5 秒延迟，最多尝试两次刷新
-        for delay in (2.5, 4.0):
-            await asyncio.sleep(delay)
-            await self._async_refresh_snapshot(source=source, force_content_check=True)
-            if self._image_version != prev_version:
-                return
+            # 门锁上传抓拍到 OSS 可能有 2~5 秒延迟，最多尝试两次刷新
+            for delay in (2.5, 4.0):
+                await asyncio.sleep(delay)
+                await self._async_safe_refresh(source, force_content_check=True, timeout=12.0)
+                if self._image_version != prev_version:
+                    return
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("门铃 %s 事件抓拍刷新异常: %s", self._name, err)
 
     async def _async_refresh_snapshot(
         self, source: str = "poll", force_content_check: bool = False
@@ -248,15 +270,19 @@ class DingDingCamera(DingDingEntity, Camera):
             event_info = await self.coordinator.api.get_latest_event_snapshot(
                 self._uid, event_type=get_device_event_type(device)
             )
-            if event_info and event_info.get("img_url"):
-                ok = await self._async_download_and_cache(
-                    event_info["img_url"],
-                    snapshot_time=event_info.get("time"),
-                    source=f"{source}_event_record",
-                    force=force_content_check,
-                )
-                if ok:
-                    return self._last_image
+            if event_info:
+                candidates = event_info.get("candidates") or [event_info]
+                for cand in candidates:
+                    if not isinstance(cand, dict) or not cand.get("img_url"):
+                        continue
+                    ok = await self._async_download_and_cache(
+                        cand["img_url"],
+                        snapshot_time=cand.get("time"),
+                        source=f"{source}_event_record",
+                        force=force_content_check,
+                    )
+                    if ok and self._last_image:
+                        return self._last_image
 
             # 2. 兜底使用设备列表中的 img 字段
             raw_img = device.get("img", "") if device else ""
@@ -313,9 +339,12 @@ class DingDingCamera(DingDingEntity, Camera):
         # 原子写入临时文件，供 HomeKit 点开视频卡片时展示最新抓拍
         await self.hass.async_add_executor_job(self._write_snapshot_file, data)
         # 刷新 access_token，使 entity_picture 地址变化，强制前端重新取图
-        if hasattr(self, "async_update_token"):
-            self.async_update_token()
-        self.async_write_ha_state()
+        try:
+            if hasattr(self, "async_update_token"):
+                self.async_update_token()
+            self.async_write_ha_state()
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("门铃 %s 写入状态异常: %s", self._name, err)
         self._frame_event.set()
         _LOGGER.debug(
             "门铃 %s 抓拍图已更新 (%d bytes, orientation=%d, source=%s, version=%d)",
@@ -387,16 +416,25 @@ class DingDingCamera(DingDingEntity, Camera):
     async def async_camera_image(
         self, width: Optional[int] = None, height: Optional[int] = None
     ) -> Optional[bytes]:
-        """返回最新抓拍图 JPEG 字节（HA 卡片与 HomeKit 快照均调用此方法）"""
-        now = time.monotonic()
-        self._touch_viewer()
-        if (
-            self._last_image is None
-            or (now - self._last_refresh_monotonic) >= SNAPSHOT_STALE_SECONDS
-        ):
-            await self._async_refresh_snapshot(
-                source="on_demand", force_content_check=True
-            )
+        """返回最新抓拍图 JPEG 字节（HA 卡片与 HomeKit 快照均调用此方法）
+
+        HA 对 camera_proxy 有 10 秒超时，超时/None 都会返回 500：
+        - 已有缓存图时立即返回缓存图，后台异步刷新，不阻塞请求；
+        - 首次无缓存时才同步拉取，并严格限制在 7 秒内完成。
+        """
+        try:
+            now = time.monotonic()
+            self._last_viewer_activity = now
+            self._touch_viewer()
+            if self._last_image is not None:
+                if (now - self._last_refresh_monotonic) >= SNAPSHOT_STALE_SECONDS:
+                    self.hass.async_create_task(
+                        self._async_safe_refresh("on_demand_bg", timeout=10.0)
+                    )
+                return self._last_image
+            await self._async_safe_refresh("on_demand", timeout=7.0)
+        except Exception as err:  # noqa: BLE001
+            _LOGGER.debug("门铃 %s async_camera_image 异常: %s", self._name, err)
         return self._last_image
 
     @property

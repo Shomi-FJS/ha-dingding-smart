@@ -11,5 +11,5 @@
   "iot_class": "cloud_push",
   "issue_tracker": "https://github.com/roundRekt/ha-dingding-smart/issues",
   "requirements": ["aiohttp>=3.8.0"],
-  "version": "1.0.37"
+  "version": "1.0.38"
 }

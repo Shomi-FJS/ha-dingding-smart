@@ -766,6 +766,7 @@ class DingDingAPI:
                     new_event_url,
                     headers=headers,
                     json={"uuid": uid, "type": event_type},
+                    timeout=aiohttp.ClientTimeout(total=8),
                 ) as resp:
                     response_text = await resp.text()
                     if 200 <= resp.status < 300:
@@ -775,24 +776,33 @@ class DingDingAPI:
                                 if await self.login():
                                     headers["Token"] = self.token
                                     continue
-                            event_list = (result.get("resultData") or {}).get("eventList") or []
+                            rd = result.get("resultData")
+                            event_list = (rd.get("eventList") or []) if isinstance(rd, dict) else []
+                            candidates = []
                             for item in event_list:
                                 if not isinstance(item, dict):
                                     continue
                                 img_url = decode_image_url(item.get("img"))
-                                if img_url:
-                                    ts = item.get("time_stamp")
-                                    ts_str = (
-                                        time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
-                                        if isinstance(ts, (int, float)) and ts > 0
-                                        else item.get("time")
-                                    )
-                                    return {
+                                if not img_url:
+                                    continue
+                                ts = item.get("time_stamp")
+                                ts_str = (
+                                    time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(ts))
+                                    if isinstance(ts, (int, float)) and ts > 0
+                                    else item.get("time")
+                                )
+                                candidates.append(
+                                    {
                                         "img_url": img_url,
                                         "time": ts_str,
                                         "type": item.get("type"),
                                         "event_guid": item.get("event_guid"),
                                     }
+                                )
+                            if candidates:
+                                first = dict(candidates[0])
+                                first["candidates"] = candidates[:8]
+                                return first
                         break
                     if resp.status in (400, 401) and attempt == 0:
                         if await self.login():
@@ -805,17 +815,19 @@ class DingDingAPI:
 
         # 2. 兜底：拉取设备列表中的实时 img 字段
         try:
-            devices = await self.get_device_list()
+            devices = await asyncio.wait_for(self.get_device_list(), timeout=10)
             for dev in devices:
                 if isinstance(dev, dict) and dev.get("uid") == uid:
                     img_url = decode_image_url(dev.get("img"))
                     if img_url:
-                        return {
+                        info = {
                             "img_url": img_url,
                             "time": dev.get("dev_update_time"),
                             "type": "device_img",
                             "event_guid": None,
                         }
+                        info["candidates"] = [dict(info)]
+                        return info
         except Exception as err:
             _LOGGER.debug("拉取设备列表获取 %s 最新 img 异常: %s", uid, err)
 
