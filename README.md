@@ -102,7 +102,7 @@ dingding_smart:
 
 | 实体ID | 名称 | 说明 |
 |---------|------|------|
-| `camera.{device_name}_门铃画面` | 门铃画面 | 可视门铃抓拍摄像头。支持静态抓拍与实时流（本机 MJPEG 转 HLS，适配 HA 卡片与 HomeKit）；打开实时画面时会自动轮询云端最新抓拍，观看结束后停止轮询。 |
+| `camera.{device_name}_门铃画面` | 门铃画面 | 可视门铃抓拍摄像头。支持静态抓拍与实时流（走 HA 原生 `/api/camera_proxy_stream`，不额外开本地服务，适配 Web / Android / iOS App）；打开实时画面时会自动轮询云端最新抓拍，观看结束后停止轮询。 |
 
 ### 门锁实体 (Lock)
 
@@ -448,6 +448,10 @@ homeassistant/
 欢迎提交Issue和Pull Request！
 
 ## 版本历史
+
+### v1.0.37 (2026-12-25)
+- ✅ 移除插件内本地 aiohttp 流服务，改由 HA 原生 `handle_async_mjpeg_stream`（`/api/camera_proxy_stream`）提供 MJPEG 流，避免额外端口与跨端兼容问题
+- ✅ 不再声明 STREAM 特性，HA 前端在 Web / Android / iOS App 中直接选择 MJPEG 实时流（不再走 HLS）
 
 ### v1.0.36 (2026-12-25)
 - ✅ 修复实时门铃画面停留在静态首帧：`stream_source` 改为本机回环 MJPEG 实时流，持续推送最新抓拍帧

@@ -4,7 +4,6 @@ import hashlib
 import io
 import logging
 import os
-import secrets
 import tempfile
 import time
 from contextlib import suppress
@@ -15,17 +14,7 @@ from aiohttp import web
 from PIL import Image
 
 from homeassistant.components.camera import Camera
-
-try:  # Home Assistant 2024.x+
-    from homeassistant.components.camera import CameraEntityFeature
-
-    _STREAM_FEATURE = CameraEntityFeature.STREAM
-except ImportError:  # 兼容较旧版本
-    from homeassistant.components.camera import SUPPORT_STREAM
-
-    _STREAM_FEATURE = SUPPORT_STREAM
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EVENT_HOMEASSISTANT_STOP
 from homeassistant.core import Event, HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
@@ -42,9 +31,6 @@ from .entity import DingDingEntity
 
 _LOGGER = logging.getLogger(__name__)
 
-# 本地 MJPEG 流服务在 hass.data 中的键
-STREAM_SERVER_KEY = f"{DOMAIN}_camera_stream_server"
-
 # 有人观看实时画面时，轮询云端最新抓拍的间隔（秒）
 LIVE_POLL_INTERVAL = 2.0
 # 停止观看后继续轮询的宽限时间（秒）
@@ -57,62 +43,6 @@ SNAPSHOT_STALE_SECONDS = 2.0
 STREAM_BOUNDARY = "dingdingframe"
 
 
-class _CameraStreamServer:
-    """本机回环 MJPEG 流服务：持续输出最新抓拍帧，供 HA stream / HomeKit 消费
-
-    原来的 stream_source 返回 `-loop 1 -i 静态文件`，ffmpeg 只读取一次文件，
-    后续抓拍更新不会反映到已经建立的实时流里，画面就永远停在第一帧。
-    这里改为从本机 HTTP 端口持续推送最新的 JPEG 帧，画面会随抓拍更新。
-    """
-
-    def __init__(self) -> None:
-        self.port: Optional[int] = None
-        self.token = secrets.token_urlsafe(12)
-        self._runner: Optional[web.AppRunner] = None
-        self._site: Optional[web.TCPSite] = None
-        self._cameras: Dict[str, "DingDingCamera"] = {}
-
-    def register(self, uid: str, camera: "DingDingCamera") -> None:
-        self._cameras[uid] = camera
-
-    def unregister(self, uid: str) -> None:
-        self._cameras.pop(uid, None)
-
-    async def async_start(self) -> None:
-        """在 127.0.0.1 的随机端口启动服务"""
-        app = web.Application()
-        app.router.add_get("/live/{uid}", self._handle_live)
-        self._runner = web.AppRunner(app, access_log=None)
-        await self._runner.setup()
-        self._site = web.TCPSite(self._runner, "127.0.0.1", 0)
-        await self._site.start()
-        server = getattr(self._site, "_server", None)
-        if server is not None and server.sockets:
-            self.port = server.sockets[0].getsockname()[1]
-
-    async def async_stop(self) -> None:
-        """停止服务（Home Assistant 退出时调用）"""
-        if self._site is not None:
-            await self._site.stop()
-            self._site = None
-        if self._runner is not None:
-            await self._runner.cleanup()
-            self._runner = None
-        self.port = None
-
-    def live_url(self, uid: str) -> str:
-        """返回指定摄像头的本机 MJPEG 地址"""
-        return f"http://127.0.0.1:{self.port}/live/{uid}?k={self.token}"
-
-    async def _handle_live(self, request: web.Request) -> web.StreamResponse:
-        if request.query.get("k") != self.token:
-            raise web.HTTPUnauthorized()
-        camera = self._cameras.get(request.match_info.get("uid", ""))
-        if camera is None:
-            raise web.HTTPNotFound()
-        return await camera.async_handle_live_stream(request)
-
-
 async def async_setup_entry(
     hass: HomeAssistant,
     entry: ConfigEntry,
@@ -121,22 +51,6 @@ async def async_setup_entry(
     """设置门铃摄像头实体"""
     coordinator: DingDingCoordinator = hass.data[DOMAIN][entry.entry_id]["coordinator"]
     devices = coordinator.devices
-
-    # 启动本地 MJPEG 流服务（整个 HA 生命周期只启动一次）
-    data = hass.data.setdefault(DOMAIN, {})
-    if not isinstance(data.get(STREAM_SERVER_KEY), _CameraStreamServer):
-        stream_server = _CameraStreamServer()
-        try:
-            await stream_server.async_start()
-            data[STREAM_SERVER_KEY] = stream_server
-            _LOGGER.info("本地门铃实时流服务已启动: 127.0.0.1:%s", stream_server.port)
-
-            async def _async_stop_stream_server(_event: Event) -> None:
-                await stream_server.async_stop()
-
-            hass.bus.async_listen_once(EVENT_HOMEASSISTANT_STOP, _async_stop_stream_server)
-        except Exception as err:  # noqa: BLE001
-            _LOGGER.warning("启动本地门铃实时流服务失败，实时画面将退回抓拍模式: %s", err)
 
     entities = []
     for device in devices:
@@ -156,8 +70,10 @@ class DingDingCamera(DingDingEntity, Camera):
 
     说明：
     - 适配 HomeKit 可视门铃规范：提供 `async_camera_image` 返回最新抓拍 JPEG，
-      并通过本地 MJPEG 实时流（`stream_source`）把最新抓拍持续推给 HA / HomeKit；
-      打开实时画面期间会自动轮询云端最新抓拍，避免画面停留在静态首帧。
+      并重写 HA 原生 MJPEG 流接口 `handle_async_mjpeg_stream`
+      （由 HA 自带的 `/api/camera_proxy_stream/{entity_id}` 提供，不额外开本地端口），
+      画面会随云端最新抓拍持续更新；打开实时画面期间自动轮询云端。
+    - 不声明 STREAM 特性，HA 前端（Web / Android / iOS App）会自动退回 MJPEG 流播放。
     - 配合 `binary_sensor.<name>_doorbell` 作为 HomeKit `linked_doorbell_sensor` 使用，
       即可在 iPhone / Apple TV / HomePod 上触发标准 HomeKit 可视门铃弹窗与响铃。
     """
@@ -168,7 +84,6 @@ class DingDingCamera(DingDingEntity, Camera):
         self._attr_unique_id = f"{DOMAIN}_{uid}_camera"
         self._attr_name = f"{name} 门铃画面"
         self._attr_icon = "mdi:doorbell-video"
-        self._attr_supported_features = _STREAM_FEATURE
         self._attr_is_streaming = False
         self._attr_motion_detection_enabled = False
         self.content_type = "image/jpeg"
@@ -201,32 +116,17 @@ class DingDingCamera(DingDingEntity, Camera):
         self.async_on_remove(
             self.hass.bus.async_listen(EVENT_ALARM, self._handle_snapshot_event)
         )
-        server = self._get_stream_server()
-        if server is not None:
-            server.register(self._uid, self)
         # 启动后异步预加载最新抓拍图
         self.hass.async_create_task(self._async_refresh_snapshot(source="init"))
 
     async def async_will_remove_from_hass(self) -> None:
-        """实体移除时注销流服务并停止轮询"""
-        server = self._get_stream_server()
-        if server is not None:
-            server.unregister(self._uid)
+        """实体移除时停止轮询"""
         if self._poll_task is not None and not self._poll_task.done():
             self._poll_task.cancel()
             with suppress(asyncio.CancelledError):
                 await self._poll_task
         self._poll_task = None
         await super().async_will_remove_from_hass()
-
-    def _get_stream_server(self) -> Optional[_CameraStreamServer]:
-        """获取本地 MJPEG 流服务实例"""
-        data = self.hass.data.get(DOMAIN)
-        if isinstance(data, dict):
-            server = data.get(STREAM_SERVER_KEY)
-            if isinstance(server, _CameraStreamServer):
-                return server
-        return None
 
     def _touch_viewer(self) -> None:
         """记录有人在看画面，并确保轮询任务在运行"""
@@ -251,8 +151,12 @@ class DingDingCamera(DingDingEntity, Camera):
         finally:
             self._poll_task = None
 
-    async def async_handle_live_stream(self, request: web.Request) -> web.StreamResponse:
-        """本机 MJPEG 实时流：有新抓拍立刻推送，无更新时每秒续一帧保持 HLS 存活"""
+    async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse:
+        """HA 原生 MJPEG 流接口：有新抓拍立刻推送，无更新时每秒续一帧保持连接
+
+        由 Home Assistant 自带的 /api/camera_proxy_stream/{entity_id} 调用，
+        鉴权、跨端兼容（Web / Android / iOS App）全部交给 HA 处理。
+        """
         response = web.StreamResponse(
             status=200,
             reason="OK",
@@ -260,7 +164,6 @@ class DingDingCamera(DingDingEntity, Camera):
                 "Content-Type": f"multipart/x-mixed-replace; boundary={STREAM_BOUNDARY}",
                 "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
                 "Pragma": "no-cache",
-                "Connection": "close",
             },
         )
         await response.prepare(request)
@@ -495,18 +398,6 @@ class DingDingCamera(DingDingEntity, Camera):
                 source="on_demand", force_content_check=True
             )
         return self._last_image
-
-    async def stream_source(self) -> Optional[str]:
-        """返回本机 MJPEG 实时流地址（画面会随云端最新抓拍持续更新）"""
-        server = self._get_stream_server()
-        if server is None or server.port is None:
-            return None
-        if self._last_image is None:
-            await self._async_refresh_snapshot(
-                source="stream_init", force_content_check=True
-            )
-        self._touch_viewer()
-        return server.live_url(self._uid)
 
     @property
     def extra_state_attributes(self) -> Dict[str, Any]:
