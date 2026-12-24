@@ -810,7 +810,7 @@ class DingDingAPI:
                             continue
                     break
             except Exception as err:
-                _LOGGER.debug("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
+                _LOGGER.warning("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
                 break
 
         # 2. 兜底：拉取设备列表中的实时 img 字段

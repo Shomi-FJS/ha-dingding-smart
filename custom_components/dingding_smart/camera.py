@@ -99,6 +99,8 @@ class DingDingCamera(DingDingEntity, Camera):
         self._active_streams = 0
         self._poll_task: Optional[asyncio.Task] = None
         self._frame_event = asyncio.Event()
+        self._placeholder_image: Optional[bytes] = None
+        self._last_warn_monotonic = 0.0
         self._snapshot_path = os.path.join(
             tempfile.gettempdir(), f"{DOMAIN}_{uid}_snapshot.jpg"
         )
@@ -166,7 +168,12 @@ class DingDingCamera(DingDingEntity, Camera):
                 timeout=timeout,
             )
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("门铃 %s 刷新抓拍失败 (%s): %s", self._name, source, err)
+            if self._last_image is None:
+                _LOGGER.warning(
+                    "门铃 %s 首次获取抓拍失败 (%s): %s", self._name, source, err
+                )
+            else:
+                _LOGGER.debug("门铃 %s 刷新抓拍失败 (%s): %s", self._name, source, err)
             return self._last_image
 
     async def handle_async_mjpeg_stream(self, request: web.Request) -> web.StreamResponse:
@@ -413,6 +420,41 @@ class DingDingCamera(DingDingEntity, Camera):
         except OSError as err:
             _LOGGER.warning("写入门铃抓拍缓存文件失败: %s", err)
 
+    def _read_disk_snapshot(self) -> Optional[bytes]:
+        """读取磁盘上的历史抓拍缓存（容器重启后内存为空时兜底）"""
+        try:
+            if os.path.exists(self._snapshot_path):
+                with open(self._snapshot_path, "rb") as fp:
+                    data = fp.read()
+                return data or None
+        except OSError as err:
+            _LOGGER.debug("读取本地历史抓拍失败: %s", err)
+        return None
+
+    def _get_placeholder_image(self) -> Optional[bytes]:
+        """生成灰色占位 JPEG，避免无图时 HA camera_proxy 返回 500"""
+        if self._placeholder_image:
+            return self._placeholder_image
+        try:
+            out = io.BytesIO()
+            Image.new("RGB", (480, 480), (70, 75, 85)).save(out, format="JPEG", quality=80)
+            self._placeholder_image = out.getvalue()
+            return self._placeholder_image
+        except Exception:  # noqa: BLE001
+            return None
+
+    def _warn_missing_snapshot(self, reason: str) -> None:
+        """限频告警（5 分钟一次），方便从 HA 默认 INFO/WARNING 日志定位原因"""
+        now = time.monotonic()
+        if now - self._last_warn_monotonic >= 300:
+            self._last_warn_monotonic = now
+            _LOGGER.warning(
+                "门铃 %s (%s) 当前没有可用抓拍图，返回历史缓存/占位图。原因: %s",
+                self._name,
+                self._uid,
+                reason,
+            )
+
     async def async_camera_image(
         self, width: Optional[int] = None, height: Optional[int] = None
     ) -> Optional[bytes]:
@@ -420,7 +462,7 @@ class DingDingCamera(DingDingEntity, Camera):
 
         HA 对 camera_proxy 有 10 秒超时，超时/None 都会返回 500：
         - 已有缓存图时立即返回缓存图，后台异步刷新，不阻塞请求；
-        - 首次无缓存时才同步拉取，并严格限制在 7 秒内完成。
+        - 首次无内存缓存时先尝试云端（上限 6 秒），再退回磁盘历史抓拍，最后退回占位图。
         """
         try:
             now = time.monotonic()
@@ -432,10 +474,26 @@ class DingDingCamera(DingDingEntity, Camera):
                         self._async_safe_refresh("on_demand_bg", timeout=10.0)
                     )
                 return self._last_image
-            await self._async_safe_refresh("on_demand", timeout=7.0)
+            await self._async_safe_refresh("on_demand", timeout=6.0)
+            if self._last_image is not None:
+                return self._last_image
+
+            disk_image = await asyncio.wait_for(
+                self.hass.async_add_executor_job(self._read_disk_snapshot),
+                timeout=1.5,
+            )
+            if disk_image:
+                self._last_image = disk_image
+                self._last_image_digest = hashlib.sha1(disk_image).hexdigest()
+                self._image_version += 1
+                self._last_snapshot_source = "disk_cache"
+                return disk_image
+
+            self._warn_missing_snapshot("云端未返回可下载的抓拍图，且无本地缓存")
+            return self._get_placeholder_image()
         except Exception as err:  # noqa: BLE001
-            _LOGGER.debug("门铃 %s async_camera_image 异常: %s", self._name, err)
-        return self._last_image
+            _LOGGER.warning("门铃 %s async_camera_image 异常，尝试兜底图片: %s", self._name, err)
+            return self._last_image or self._get_placeholder_image()
 
     @property
     def extra_state_attributes(self) -> Dict[str, Any]:
