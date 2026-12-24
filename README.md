@@ -98,6 +98,12 @@ dingding_smart:
 
 本集成支持 Home Assistant 设备注册表（Device Registry），会将每个门锁设备的门锁实体、传感器、二进制传感器统一归入到同一个设备卡片下。
 
+### 摄像头实体 (Camera)
+
+| 实体ID | 名称 | 说明 |
+|---------|------|------|
+| `camera.{device_name}_门铃画面` | 门铃画面 | 可视门铃抓拍摄像头。支持静态抓拍与实时流（本机 MJPEG 转 HLS，适配 HA 卡片与 HomeKit）；打开实时画面时会自动轮询云端最新抓拍，观看结束后停止轮询。 |
+
 ### 门锁实体 (Lock)
 
 | 实体ID | 名称 | 说明 |
@@ -352,6 +358,25 @@ automation:
 
 ## 技术细节
 
+### 远程开锁协议（基于叮叮智能 App 1.6.5.9 逆向）
+
+点击开锁时优先走官方 App 同款云端接口：
+
+- **接口**: `POST https://{region}iot.lancens.com:6448/v1/api/app/open/lock`
+- **请求头**: `baseUrl: formal`、`Token: <登录token>`、`bundleid: com.lancens.wxdoorbell`
+- **请求体**:
+  ```json
+  {
+    "apikey": "599dddd296b3be82bec52a8e09ead75e",
+    "uuid": "<设备UID>",
+    "time": 1798000000,
+    "sign": "sha1(Token + apikey + uuid + API_PUBLIC_KEY + time)"
+  }
+  ```
+- **结果**: `{"message":"success"}` 表示开锁成功；`device offline` 表示设备离线；`not sharing time` 表示不在分享时段
+
+若云端开锁失败，会回退到原有通道 A（`IVIEWSAVAPIs` TLS:11201，命令 `10001` 登录 → `1000/244` 上报用户名 → `100` 开锁）以及等待门铃唤醒的机制。
+
 ### 推送协议
 
 - **协议**: SSL/TLS over TCP
@@ -423,6 +448,18 @@ homeassistant/
 欢迎提交Issue和Pull Request！
 
 ## 版本历史
+
+### v1.0.36 (2026-12-25)
+- ✅ 修复实时门铃画面停留在静态首帧：`stream_source` 改为本机回环 MJPEG 实时流，持续推送最新抓拍帧
+- ✅ 打开实时画面期间每 2 秒轮询云端最新抓拍，抓拍变化立即刷新流与实体图片，观看结束后自动停止轮询
+- ✅ 修复相同图片地址内容更新被跳过的问题（改为按内容 SHA-1 比对，更新后刷新 access_token 防前端缓存）
+- ✅ 声明 CameraEntityFeature.STREAM，HA 卡片/HomeKit 点开实时画面时走动态流
+- ✅ 修复 `event/new` 的 type 参数硬编码为 `"1"` 的问题：按官方 App 规则根据设备类型传入（门锁/可视门锁/可视门铃为 `"6"`），此前门锁/门铃事件抓拍一直拉不到最新
+
+### v1.0.35 (2026-12-25)
+- ✅ 修复点击开锁失效：改用官方 App 同款云端开锁接口 `POST v1/api/app/open/lock`（含 apikey/time/sign 签名）
+- ✅ 开锁失败时保留通道 A 与门铃唤醒回退逻辑
+- ✅ 门铃唤醒后的自动开锁同样优先走云端接口，失败再回退通道 A
 
 ### v1.0.25 (2026-10-18)
 - ✅ 新增门锁设备映射（支持 HA 原生 Lock 平台）

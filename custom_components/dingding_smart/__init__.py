@@ -5,6 +5,7 @@
 """
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import socket
@@ -110,11 +111,41 @@ def decode_image_url(raw: Optional[str]) -> str:
         pass
     return ""
 
+
+def get_device_event_type(device: Optional[dict]) -> str:
+    """按设备类型返回 event/new 接口的 type 参数（与官方 App BaseDevice.getDeviceEventType 一致）
+
+    - 7/4/3（Firefly/IPC 类）: "0"
+    - 6/1（MCCardy/H264 门铃）: "1"
+    - 其余（2/16/9/5/13 等门锁、可视门锁、可视门铃）: "6"
+    """
+    device_type = str((device or {}).get("device") or "").strip()
+    if device_type in ("7", "4", "3"):
+        return "0"
+    if device_type in ("6", "1"):
+        return "1"
+    return "6"
+
 IOT_LOGIN_ERRORS = {
     -1: "设备离线或不存在 (device offline)",
     -2: "注册信息无效 (invalid registration info)",
     -3: "重复登录 (duplicate login)",
     -4: "设备令牌无效或不在分享时段 (invalid live token)",
+}
+
+# 云端 HTTP 开锁 (与叮叮智能 App 点击“开锁”一致)
+# POST v1/api/app/open/lock
+# sign = sha1(token + API_KEY + uuid + API_PUBLIC_KEY + time)
+OPEN_LOCK_API_KEY = "599dddd296b3be82bec52a8e09ead75e"
+OPEN_LOCK_API_PUBLIC_KEY = (
+    "5a66sj247hfe7jxfpbtryaes6pjrzisw8ey7zjy62ki56cizwhctsfzjdny5yhwzc8rx7wt7k7xbcpw8jpzik"
+    "8775b4f5ajdptib4phd5h3zpnzfrmedmatmhbphh5eiba6tm3535kdpxiidtrkb5h4wbdk57kxxnhxip443hjf2p"
+    "pe283rscdarrhzesc33md3a84fahansbedrxmnf2b74k2tsx65k4xkhhf6kd6f6abtyp6654peeb4bjpiip"
+)
+OPEN_LOCK_RESULT_ERRORS = {
+    "device offline": "设备离线或不存在 (device offline)",
+    "not sharing time": "不在分享时段 (not sharing time)",
+    "safe_password error": "安全密码错误 (safe_password error)",
 }
 
 # 推送事件类型
@@ -627,8 +658,92 @@ class DingDingAPI:
             break
         return False, last_msg
 
-    async def get_latest_event_snapshot(self, uid: str) -> Optional[dict]:
-        """获取指定设备最新抓拍图（优先 v1/api/user/device/event/new，其次设备实时 img）"""
+    @staticmethod
+    def _open_lock_sign(token: str, uid: str, ts: int) -> str:
+        """计算云端开锁签名: sha1(Token + API_KEY + uuid + API_PUBLIC_KEY + time)"""
+        raw = f"{token}{OPEN_LOCK_API_KEY}{uid}{OPEN_LOCK_API_PUBLIC_KEY}{ts}"
+        return hashlib.sha1(raw.encode("utf-8")).hexdigest()
+
+    async def unlock_device_via_http(
+        self, uid: str, max_retries: int = 1, retry_delay: float = 0.6
+    ) -> tuple[bool, str]:
+        """通过官方 App 同款云端接口 (POST v1/api/app/open/lock) 远程开锁
+
+        该路径不依赖设备是否已完成 P2P/IoT 上线注册，只要设备在线即可立即开锁。
+        """
+        if not self.token:
+            if not await self.login():
+                return False, "未登录，无法获取开锁令牌"
+
+        session = await self._get_session()
+        url = f"{self.api_host}v1/api/app/open/lock"
+
+        last_msg = "未知错误"
+        for attempt in range(max_retries + 2):
+            ts = int(time.time())
+            headers = {
+                "baseUrl": "formal",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Connection": "close",
+                "bundleid": "com.lancens.wxdoorbell",
+                "Token": self.token,
+            }
+            payload = {
+                "apikey": OPEN_LOCK_API_KEY,
+                "uuid": uid,
+                "time": ts,
+                "sign": self._open_lock_sign(self.token or "", uid, ts),
+            }
+            try:
+                async with session.post(url, headers=headers, json=payload) as resp:
+                    response_text = await resp.text()
+                    result: dict = {}
+                    try:
+                        parsed = json.loads(response_text)
+                        if isinstance(parsed, dict):
+                            result = parsed
+                    except (ValueError, TypeError):
+                        pass
+                    message = result.get("message") if isinstance(result.get("message"), str) else ""
+
+                    if 200 <= resp.status < 300:
+                        if message == "success":
+                            _LOGGER.info("设备 %s 云端 HTTP 开锁成功 (第%d次尝试)", uid, attempt + 1)
+                            return True, "开锁成功"
+                        if message:
+                            reason = OPEN_LOCK_RESULT_ERRORS.get(message, message)
+                            _LOGGER.warning("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
+                            return False, reason
+                        return False, f"云端开锁响应异常: {response_text[:200]}"
+
+                    # Token 失效时重新登录后重试一次
+                    if resp.status in (400, 401) and attempt == 0 and (
+                        "no token" in response_text or resp.status == 401
+                    ):
+                        _LOGGER.warning("云端开锁返回 HTTP %s (%s)，尝试重新登录", resp.status, message or response_text[:100])
+                        if await self.login():
+                            continue
+
+                    reason = OPEN_LOCK_RESULT_ERRORS.get(message, "") or message or f"HTTP {resp.status}: {response_text[:200]}"
+                    _LOGGER.error("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
+                    return False, reason
+            except Exception as err:
+                last_msg = f"云端开锁请求异常: {err}"
+                _LOGGER.warning("设备 %s 云端开锁请求异常 (第%d次): %s", uid, attempt + 1, err)
+                if attempt < max_retries:
+                    await asyncio.sleep(retry_delay)
+                    continue
+                return False, last_msg
+        return False, last_msg
+
+    async def get_latest_event_snapshot(
+        self, uid: str, event_type: str = "1"
+    ) -> Optional[dict]:
+        """获取指定设备最新抓拍图（优先 v1/api/user/device/event/new，其次设备实时 img）
+
+        event_type 需按设备类型传入（见 get_device_event_type），门锁/可视门锁为 "6"。
+        """
         if not self.token:
             if not await self.login():
                 return None
@@ -650,7 +765,7 @@ class DingDingAPI:
                 async with session.post(
                     new_event_url,
                     headers=headers,
-                    json={"uuid": uid, "type": "1"},
+                    json={"uuid": uid, "type": event_type},
                 ) as resp:
                     response_text = await resp.text()
                     if 200 <= resp.status < 300:

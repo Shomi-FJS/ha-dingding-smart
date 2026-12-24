@@ -21,7 +21,7 @@ _LOGGER = logging.getLogger(__name__)
 
 # 按下开锁后保持"正在开锁"等待门铃唤醒的最长时间（秒）
 UNLOCKING_TIMEOUT = 60
-# 门铃按响后的唤醒在线窗口（秒）：此窗口内点开锁直接尝试通道A立刻开门
+# 门铃按响后的唤醒在线窗口（秒）：此窗口内点开锁失败时用通道A立刻开门
 DOORBELL_WAKE_WINDOW = 60
 # 真实开锁成功后保持"已开启"状态，自动恢复"已关闭"的延迟时间（秒）
 AUTO_LOCK_DELAY = 15
@@ -151,7 +151,7 @@ class DingDingLock(DingDingEntity, LockEntity):
 
     @callback
     def _handle_door_call_event(self, event: Event) -> None:
-        """处理门铃呼叫事件：记录唤醒时间；若正在等待门铃开锁，则通过通道A自动开锁"""
+        """处理门铃呼叫事件：记录唤醒时间；若正在等待门铃开锁，则自动执行云端开锁"""
         if event.data.get("uid") != self._uid:
             return
 
@@ -165,7 +165,7 @@ class DingDingLock(DingDingEntity, LockEntity):
             return
 
         _LOGGER.info(
-            "门锁 %s 在正在开锁等待期内收到门铃呼叫，立即通过通道A自动开锁",
+            "门锁 %s 在正在开锁等待期内收到门铃呼叫，立即执行远程开锁",
             self._name,
         )
         self._cancel_active_timer()
@@ -179,18 +179,23 @@ class DingDingLock(DingDingEntity, LockEntity):
         self.hass.async_create_task(self._execute_channel_a_unlock())
 
     async def _execute_channel_a_unlock(self) -> None:
-        """通过通道A (IVIEWSAVAPIs TLS:11201) 执行远程开锁"""
+        """门铃唤醒后执行远程开锁：优先云端 HTTP 开锁，失败再走通道A (IVIEWSAVAPIs TLS:11201)"""
         try:
-            ok, msg = await self.coordinator.api.unlock_device_via_iot(self._uid)
+            ok, msg = await self.coordinator.api.unlock_device_via_http(self._uid)
+            if not ok:
+                _LOGGER.warning(
+                    "门锁 %s 门铃唤醒后云端 HTTP 开锁失败 (%s)，改用通道A", self._name, msg
+                )
+                ok, msg = await self.coordinator.api.unlock_device_via_iot(self._uid)
             if not self._is_unlocking:
                 return
             if ok:
-                _LOGGER.info("门锁 %s 门铃触发通道A自动开锁成功: %s", self._name, msg)
+                _LOGGER.info("门锁 %s 门铃触发自动开锁成功: %s", self._name, msg)
                 self._last_door_call_time = None
-                self._mark_unlocked("门铃自动开锁 (通道A)", msg, "门铃唤醒自动开锁")
+                self._mark_unlocked("门铃自动开锁", msg, "门铃唤醒自动开锁")
                 self.coordinator.schedule_refresh()
             else:
-                _LOGGER.error("门锁 %s 门铃触发通道A自动开锁失败: %s", self._name, msg)
+                _LOGGER.error("门锁 %s 门铃触发自动开锁失败: %s", self._name, msg)
                 self._cancel_active_timer()
                 self._is_unlocking = False
                 self._is_locked = True
@@ -234,7 +239,7 @@ class DingDingLock(DingDingEntity, LockEntity):
 
     @callback
     def _enter_waiting_for_doorbell(self) -> None:
-        """进入 60 秒正在开锁状态，等待门铃唤醒后自动通过通道A开锁"""
+        """进入 60 秒正在开锁状态，等待门铃唤醒后自动执行云端开锁"""
         self._cancel_active_timer()
         self._is_unlocking = True
         self._is_locked = True
@@ -245,57 +250,62 @@ class DingDingLock(DingDingEntity, LockEntity):
         )
 
         _LOGGER.info(
-            "门锁 %s 进入正在开锁状态（%d秒内收到门铃将通过通道A自动开锁）",
+            "门锁 %s 进入正在开锁状态（%d秒内收到门铃将自动云端开锁）",
             self._name,
             UNLOCKING_TIMEOUT,
         )
         self.async_write_ha_state()
 
     async def async_unlock(self, **kwargs: Any) -> None:
-        """开锁：若60秒内已收到门铃则直接尝试通道A开门（期间显示正在开锁），否则保持正在开锁等待门铃最多60秒"""
+        """开锁：优先走官方 App 同款云端 HTTP 开锁接口 (v1/api/app/open/lock)；
+        失败时若刚收到门铃唤醒则尝试通道A，否则保持正在开锁状态等待门铃最多 60 秒"""
         now = datetime.now()
         recently_called = (
             self._last_door_call_time is not None
             and (now - self._last_door_call_time).total_seconds() <= DOORBELL_WAKE_WINDOW
         )
 
-        if recently_called and not self._unlocking_via_doorbell:
-            _LOGGER.info(
-                "门锁 %s 距上次门铃呼叫在 %d 秒内，显示正在开锁并直接通过通道A尝试立即开门",
-                self._name,
-                DOORBELL_WAKE_WINDOW,
-            )
-            self._cancel_active_timer()
-            self._armed_for_doorbell = False
-            self._armed_until = None
-            self._unlocking_via_doorbell = True
-            self._is_unlocking = True
-            self._is_locked = True
-            self.async_write_ha_state()
-            try:
+        self._cancel_active_timer()
+        self._armed_for_doorbell = False
+        self._armed_until = None
+        self._unlocking_via_doorbell = True
+        self._is_unlocking = True
+        self._is_locked = True
+        self.async_write_ha_state()
+
+        ok = False
+        msg = ""
+        try:
+            ok, msg = await self.coordinator.api.unlock_device_via_http(self._uid)
+            if not ok and recently_called:
+                _LOGGER.warning(
+                    "门锁 %s 云端 HTTP 开锁失败 (%s)，距上次门铃呼叫在 %d 秒内，尝试通道A立即开门",
+                    self._name,
+                    msg,
+                    DOORBELL_WAKE_WINDOW,
+                )
                 ok, msg = await self.coordinator.api.unlock_device_via_iot(
                     self._uid, max_retries=2, retry_delay=0.8
                 )
-            finally:
-                self._unlocking_via_doorbell = False
+        finally:
+            self._unlocking_via_doorbell = False
 
-            if not self._is_unlocking:
-                return
+        if not self._is_unlocking:
+            return
 
-            if ok:
-                _LOGGER.info("门锁 %s 门铃唤醒窗口内通道A直接开锁成功: %s", self._name, msg)
-                self._last_door_call_time = None
-                self._mark_unlocked("门铃唤醒远程开锁 (通道A)", msg, "快捷控制远程开锁")
-                self.coordinator.schedule_refresh()
-                return
+        if ok:
+            _LOGGER.info("门锁 %s 远程开锁成功: %s", self._name, msg)
+            self._last_door_call_time = None
+            self._mark_unlocked("远程开锁", msg, "云端开锁")
+            self.coordinator.schedule_refresh()
+            return
 
-            _LOGGER.warning(
-                "门锁 %s 门铃唤醒窗口内通道A直接开锁失败 (%s)，继续保持正在开锁状态等待再次按门铃（%d秒）",
-                self._name,
-                msg,
-                UNLOCKING_TIMEOUT,
-            )
-
+        _LOGGER.warning(
+            "门锁 %s 远程开锁失败 (%s)，继续等待门铃唤醒（%d秒）",
+            self._name,
+            msg,
+            UNLOCKING_TIMEOUT,
+        )
         self._enter_waiting_for_doorbell()
 
     async def async_open(self, **kwargs: Any) -> None:
