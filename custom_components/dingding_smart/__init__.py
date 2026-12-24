@@ -112,6 +112,20 @@ def decode_image_url(raw: Optional[str]) -> str:
     return ""
 
 
+def is_token_invalid(text: str = "", status: Optional[int] = None) -> bool:
+    """识别服务器返回的 Token 失效（兼容 no token / invalid token / HTTP 401 等写法）"""
+    if status == 401:
+        return True
+    low = (text or "").lower()
+    return (
+        "no token" in low
+        or "invalid token" in low
+        or "token invalid" in low
+        or "token expired" in low
+        or "expired token" in low
+    )
+
+
 def get_device_event_type(device: Optional[dict]) -> str:
     """按设备类型返回 event/new 接口的 type 参数（与官方 App BaseDevice.getDeviceEventType 一致）
 
@@ -392,74 +406,71 @@ class DingDingAPI:
             _LOGGER.error("登录异常: %s", err)
             return False
 
-    async def get_device_list(self) -> list:
-        """获取设备列表"""
-        if not self.token:
-            _LOGGER.info("token为空，开始登录")
-            if not await self.login():
-                _LOGGER.error("登录失败，无法获取设备列表")
-                return []
-        _LOGGER.debug("使用token: %s", self.token[:10] + "..." if self.token else "无")
+    async def _request_with_token(
+        self,
+        method: str,
+        url: str,
+        json_body: Optional[dict] = None,
+        timeout: float = 10.0,
+        json_factory: Optional[Any] = None,
+    ) -> tuple[int, Any, str]:
+        """带 Token 的 HTTP 请求：遇到 no token / invalid token / HTTP 401 自动重新登录重试一次
+
+        返回 (status, parsed_json_or_None, raw_text)；网络异常时 status=0。
+        """
+        if not self.token and not await self.login():
+            return 0, None, "login failed"
 
         session = await self._get_session()
-        url = f"{self.api_host}v1/api/user/device"
-
-        headers = {
-            "baseUrl": "formal",
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Connection": "close",
-            "bundleid": "com.lancens.wxdoorbell",
-            "Token": self.token
-        }
-
-        try:
-            async with session.get(url, headers=headers) as resp:
-                _LOGGER.debug("获取设备列表响应状态码: %s", resp.status)
-
-                if 200 <= resp.status < 300:
-                    response_text = await resp.text()
-                    content_type = resp.headers.get("Content-Type", "")
-
+        for attempt in range(2):
+            body = json_factory() if json_factory else json_body
+            headers = {
+                "baseUrl": "formal",
+                "Accept": "application/json",
+                "Content-Type": "application/json",
+                "Connection": "close",
+                "bundleid": "com.lancens.wxdoorbell",
+                "Token": self.token or "",
+            }
+            try:
+                req_ctx = (
+                    session.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=timeout))
+                    if method.upper() == "GET"
+                    else session.post(url, headers=headers, json=body, timeout=aiohttp.ClientTimeout(total=timeout))
+                )
+                async with req_ctx as resp:
+                    text = await resp.text()
                     try:
-                        result = json.loads(response_text)
-                        if isinstance(result, dict) and result.get("message") == "no token":
-                            _LOGGER.warning("Token无效，尝试重新登录")
-                            if await self.login():
-                                headers["Token"] = self.token
-                                async with session.get(url, headers=headers) as resp2:
-                                    if resp2.status == 200:
-                                        return await resp2.json()
-                                    _LOGGER.error("重试获取设备列表失败: %s", await resp2.text())
-                                    return []
-                            _LOGGER.error("重新登录失败，无法获取设备列表")
-                            return []
-                        return result if isinstance(result, list) else []
-                    except json.JSONDecodeError:
-                        _LOGGER.error("响应不是有效的JSON，内容类型: %s", content_type)
-                        return []
-                elif resp.status in [401, 400]:
-                    response_text = await resp.text()
-                    if "no token" in response_text or resp.status == 401:
-                        _LOGGER.warning("Token无效或已过期，尝试重新登录")
+                        data = json.loads(text)
+                    except (ValueError, TypeError):
+                        data = None
+                    if attempt == 0 and is_token_invalid(text, resp.status):
+                        msg = data.get("message") if isinstance(data, dict) else ""
+                        _LOGGER.warning(
+                            "接口 %s 返回 Token 失效 (HTTP %s, %s)，自动重新登录后重试",
+                            url,
+                            resp.status,
+                            msg,
+                        )
                         if await self.login():
-                            headers["Token"] = self.token
-                            async with session.get(url, headers=headers) as resp2:
-                                if resp2.status == 200:
-                                    return await resp2.json()
-                                _LOGGER.error("重试获取设备列表失败: %s", await resp2.text())
-                                return []
-                        _LOGGER.error("重新登录失败，无法获取设备列表")
-                        return []
-                    _LOGGER.error("获取设备列表失败，状态码: %s, 响应: %s", resp.status, response_text)
-                    return []
-                else:
-                    response_text = await resp.text()
-                    _LOGGER.error("获取设备列表失败，状态码: %s, 响应: %s", resp.status, response_text)
-                    return []
-        except Exception as err:
-            _LOGGER.error("获取设备列表异常: %s", err)
+                            continue
+                    return resp.status, data, text
+            except Exception as err:
+                _LOGGER.warning("请求异常 %s %s: %s", method, url, err)
+                return 0, None, str(err)
+        return 0, None, "token retry exhausted"
+
+    async def get_device_list(self) -> list:
+        """获取设备列表（token 失效自动重新登录重试）"""
+        url = f"{self.api_host}v1/api/user/device"
+        status, result, text = await self._request_with_token("GET", url, timeout=10.0)
+        if 200 <= status < 300:
+            if isinstance(result, list):
+                return result
+            _LOGGER.error("获取设备列表响应不是列表: %s", text[:200])
             return []
+        _LOGGER.error("获取设备列表失败，状态码: %s, 响应: %s", status, text[:300])
+        return []
 
     async def close(self):
         """关闭会话"""
@@ -469,47 +480,11 @@ class DingDingAPI:
 
     async def get_device_token(self, uid: str) -> Optional[str]:
         """获取通道A设备连接令牌 (v1/api/user/device/all/{uid}/token)"""
-        if not self.token:
-            if not await self.login():
-                _LOGGER.error("登录失败，无法获取设备连接令牌")
-                return None
-
-        session = await self._get_session()
         url = f"{self.api_host}v1/api/user/device/all/{uid}/token"
-        headers = {
-            "baseUrl": "formal",
-            "Accept": "application/json",
-            "Content-Type": "application/json",
-            "Connection": "close",
-            "bundleid": "com.lancens.wxdoorbell",
-            "Token": self.token,
-        }
-
-        for attempt in range(2):
-            try:
-                async with session.get(url, headers=headers) as resp:
-                    response_text = await resp.text()
-                    if 200 <= resp.status < 300:
-                        result = json.loads(response_text)
-                        if isinstance(result, dict) and result.get("token"):
-                            return result["token"]
-                        if isinstance(result, dict) and result.get("message") == "no token" and attempt == 0:
-                            _LOGGER.warning("获取设备令牌时Token失效，尝试重新登录")
-                            if await self.login():
-                                headers["Token"] = self.token
-                                continue
-                        _LOGGER.error("获取设备连接令牌失败: %s", result)
-                        return None
-                    if resp.status in (400, 401) and attempt == 0:
-                        _LOGGER.warning("获取设备令牌返回 HTTP %s，尝试重新登录", resp.status)
-                        if await self.login():
-                            headers["Token"] = self.token
-                            continue
-                    _LOGGER.error("获取设备连接令牌失败 HTTP %s: %s", resp.status, response_text)
-                    return None
-            except Exception as err:
-                _LOGGER.error("获取设备连接令牌异常: %s", err)
-                return None
+        status, result, text = await self._request_with_token("GET", url, timeout=10.0)
+        if 200 <= status < 300 and isinstance(result, dict) and result.get("token"):
+            return result["token"]
+        _LOGGER.error("获取设备连接令牌失败 HTTP %s: %s", status, text[:200])
         return None
 
     @staticmethod
@@ -675,66 +650,46 @@ class DingDingAPI:
             if not await self.login():
                 return False, "未登录，无法获取开锁令牌"
 
-        session = await self._get_session()
         url = f"{self.api_host}v1/api/app/open/lock"
 
-        last_msg = "未知错误"
-        for attempt in range(max_retries + 2):
+        def _build_payload() -> dict:
+            # 每次请求（含重登后的重试）都使用最新 token 计算签名与时间戳
             ts = int(time.time())
-            headers = {
-                "baseUrl": "formal",
-                "Accept": "application/json",
-                "Content-Type": "application/json",
-                "Connection": "close",
-                "bundleid": "com.lancens.wxdoorbell",
-                "Token": self.token,
-            }
-            payload = {
+            return {
                 "apikey": OPEN_LOCK_API_KEY,
                 "uuid": uid,
                 "time": ts,
                 "sign": self._open_lock_sign(self.token or "", uid, ts),
             }
-            try:
-                async with session.post(url, headers=headers, json=payload) as resp:
-                    response_text = await resp.text()
-                    result: dict = {}
-                    try:
-                        parsed = json.loads(response_text)
-                        if isinstance(parsed, dict):
-                            result = parsed
-                    except (ValueError, TypeError):
-                        pass
-                    message = result.get("message") if isinstance(result.get("message"), str) else ""
 
-                    if 200 <= resp.status < 300:
-                        if message == "success":
-                            _LOGGER.info("设备 %s 云端 HTTP 开锁成功 (第%d次尝试)", uid, attempt + 1)
-                            return True, "开锁成功"
-                        if message:
-                            reason = OPEN_LOCK_RESULT_ERRORS.get(message, message)
-                            _LOGGER.warning("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
-                            return False, reason
-                        return False, f"云端开锁响应异常: {response_text[:200]}"
-
-                    # Token 失效时重新登录后重试一次
-                    if resp.status in (400, 401) and attempt == 0 and (
-                        "no token" in response_text or resp.status == 401
-                    ):
-                        _LOGGER.warning("云端开锁返回 HTTP %s (%s)，尝试重新登录", resp.status, message or response_text[:100])
-                        if await self.login():
-                            continue
-
-                    reason = OPEN_LOCK_RESULT_ERRORS.get(message, "") or message or f"HTTP {resp.status}: {response_text[:200]}"
-                    _LOGGER.error("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
-                    return False, reason
-            except Exception as err:
-                last_msg = f"云端开锁请求异常: {err}"
-                _LOGGER.warning("设备 %s 云端开锁请求异常 (第%d次): %s", uid, attempt + 1, err)
+        last_msg = "未知错误"
+        for attempt in range(max_retries + 1):
+            status, parsed, response_text = await self._request_with_token(
+                "POST", url, json_factory=_build_payload, timeout=12.0
+            )
+            if status == 0:
+                last_msg = f"云端开锁请求异常: {response_text}"
+                _LOGGER.warning("设备 %s 云端开锁请求异常 (第%d次): %s", uid, attempt + 1, response_text)
                 if attempt < max_retries:
                     await asyncio.sleep(retry_delay)
                     continue
                 return False, last_msg
+
+            result = parsed if isinstance(parsed, dict) else {}
+            message = result.get("message") if isinstance(result.get("message"), str) else ""
+            if 200 <= status < 300:
+                if message == "success":
+                    _LOGGER.info("设备 %s 云端 HTTP 开锁成功 (第%d次尝试)", uid, attempt + 1)
+                    return True, "开锁成功"
+                if message:
+                    reason = OPEN_LOCK_RESULT_ERRORS.get(message, message)
+                    _LOGGER.warning("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
+                    return False, reason
+                return False, f"云端开锁响应异常: {response_text[:200]}"
+
+            reason = OPEN_LOCK_RESULT_ERRORS.get(message, "") or message or f"HTTP {status}: {response_text[:200]}"
+            _LOGGER.error("设备 %s 云端 HTTP 开锁失败: %s", uid, reason)
+            return False, reason
         return False, last_msg
 
     async def get_latest_event_snapshot(
@@ -791,64 +746,42 @@ class DingDingAPI:
         hist_url = f"{self.api_host}v1/api/user/app/event/time/stamp"
         now_ts = int(time.time())
         for window in (7 * 86400, 30 * 86400):
-            try:
-                async with session.post(
-                    hist_url,
-                    headers=headers,
-                    json={
-                        "raw_time": 0,
-                        "start_time": now_ts - window,
-                        "end_time": now_ts,
-                        "page": 0,
-                        "page_number": 50,
-                    },
-                    timeout=aiohttp.ClientTimeout(total=8),
-                ) as resp:
-                    if 200 <= resp.status < 300:
-                        result = json.loads(await resp.text())
-                        if isinstance(result, dict):
-                            if result.get("message") == "no token":
-                                if await self.login():
-                                    headers["Token"] = self.token
-                                    continue
-                            candidates = _candidates_from(result.get("data"))
-                            if not candidates:
-                                candidates = _candidates_from(
-                                    (result.get("resultData") or {}).get("data")
-                                    if isinstance(result.get("resultData"), dict)
-                                    else None
-                                )
-                            if candidates:
-                                first = dict(candidates[0])
-                                first["candidates"] = candidates[:8]
-                                return first
-                        break
-                    _LOGGER.debug("event/time/stamp 返回 HTTP %s", resp.status)
-            except Exception as err:
-                _LOGGER.warning("调用 event/time/stamp 获取设备 %s 历史抓拍异常: %s", uid, err)
-                break
+            status, result, _ = await self._request_with_token(
+                "POST",
+                hist_url,
+                {
+                    "raw_time": 0,
+                    "start_time": now_ts - window,
+                    "end_time": now_ts,
+                    "page": 0,
+                    "page_number": 50,
+                },
+                timeout=8.0,
+            )
+            if 200 <= status < 300 and isinstance(result, dict):
+                candidates = _candidates_from(result.get("data"))
+                if not candidates and isinstance(result.get("resultData"), dict):
+                    candidates = _candidates_from(result["resultData"].get("data"))
+                if candidates:
+                    first = dict(candidates[0])
+                    first["candidates"] = candidates[:8]
+                    return first
+            else:
+                _LOGGER.debug("event/time/stamp 返回 HTTP %s", status)
 
         # 2. 旧接口兜底：最近几条事件（eventList 不筛选 uid，兼容该接口只返回本设备的情况）
         new_event_url = f"{self.api_host}v1/api/user/device/event/new"
-        try:
-            async with session.post(
-                new_event_url,
-                headers=headers,
-                json={"uuid": uid, "type": event_type},
-                timeout=aiohttp.ClientTimeout(total=6),
-            ) as resp:
-                if 200 <= resp.status < 300:
-                    result = json.loads(await resp.text())
-                    if isinstance(result, dict):
-                        rd = result.get("resultData")
-                        event_list = (rd.get("eventList") or []) if isinstance(rd, dict) else []
-                        candidates = _candidates_from(event_list)
-                        if candidates:
-                            first = dict(candidates[0])
-                            first["candidates"] = candidates[:5]
-                            return first
-        except Exception as err:
-            _LOGGER.warning("调用 event/new 获取设备 %s 抓拍异常: %s", uid, err)
+        status, result, _ = await self._request_with_token(
+            "POST", new_event_url, {"uuid": uid, "type": event_type}, timeout=6.0
+        )
+        if 200 <= status < 300 and isinstance(result, dict):
+            rd = result.get("resultData")
+            event_list = (rd.get("eventList") or []) if isinstance(rd, dict) else []
+            candidates = _candidates_from(event_list)
+            if candidates:
+                first = dict(candidates[0])
+                first["candidates"] = candidates[:5]
+                return first
 
         # 3. 兜底：设备列表的 img 字段
         try:
@@ -1458,19 +1391,12 @@ class PushListener:
         }
 
         try:
-            session = await self.api._get_session()
-            async with session.post(url, json=data, headers=headers) as resp:
-                if 200 <= resp.status < 300:
-                    result = await resp.json()
-                    if result.get("message") == "success":
-                        _LOGGER.info("绑定来电推送token成功")
-                        return True
-                    else:
-                        _LOGGER.error("绑定来电推送token失败: %s", result)
-                        return False
-                else:
-                    _LOGGER.error("绑定来电推送token失败: HTTP %s", resp.status)
-                    return False
+            status, result, _ = await self.api._request_with_token("POST", url, data, timeout=10.0)
+            if 200 <= status < 300 and isinstance(result, dict) and result.get("message") == "success":
+                _LOGGER.info("绑定来电推送token成功")
+                return True
+            _LOGGER.error("绑定来电推送token失败: HTTP %s, %s", status, result)
+            return False
         except Exception as e:
             _LOGGER.error("绑定来电推送token异常: %s", e)
             return False
@@ -1503,19 +1429,12 @@ class PushListener:
         }
 
         try:
-            session = await self.api._get_session()
-            async with session.post(url, json=data, headers=headers) as resp:
-                if 200 <= resp.status < 300:
-                    result = await resp.json()
-                    if result.get("message") == "success":
-                        _LOGGER.info("绑定消息推送token成功")
-                        return True
-                    else:
-                        _LOGGER.error("绑定消息推送token失败: %s", result)
-                        return False
-                else:
-                    _LOGGER.error("绑定消息推送token失败: HTTP %s", resp.status)
-                    return False
+            status, result, _ = await self.api._request_with_token("POST", url, data, timeout=10.0)
+            if 200 <= status < 300 and isinstance(result, dict) and result.get("message") == "success":
+                _LOGGER.info("绑定消息推送token成功")
+                return True
+            _LOGGER.error("绑定消息推送token失败: HTTP %s, %s", status, result)
+            return False
         except Exception as e:
             _LOGGER.error("绑定消息推送token异常: %s", e)
             return False

@@ -449,6 +449,11 @@ homeassistant/
 
 ## 版本历史
 
+### v1.0.41 (2026-12-25)
+- ✅ 修复 Token 失效后所有实体变 unavailable 的问题：服务端失效返回 HTTP 400 `{"message":"invalid token"}`，而旧逻辑只识别 `"no token"` / HTTP 401，不会重新登录，导致启动拿不到设备、全部实体不注册
+- ✅ 新增统一 `_request_with_token()`，覆盖设备列表、设备连接令牌、云端开锁、事件历史/最新事件、来电/消息推送 Token 绑定，遇到 `no token` / `invalid token` / HTTP 401 均自动重新登录重试
+- ✅ 云端开锁签名改为每次请求（含重登重试）实时计算，确保重登后使用新 Token 生成签名
+
 ### v1.0.40 (2026-12-25)
 - ✅ 修复根源上拿不到抓拍图的问题：`v1/api/user/device/event/new` 只返回最新 3 条事件且不过滤 type，开锁推送（type 6）不带图，几条无图开锁事件就会把带图事件挤出前 3
 - ✅ 优先使用官方消息页的 `v1/api/user/app/event/time/stamp` 时间范围历史接口（7 天 / 30 天回溯，按 `uid` 过滤）查找最新带图事件，再回退 `event/new` 与设备 `img`
