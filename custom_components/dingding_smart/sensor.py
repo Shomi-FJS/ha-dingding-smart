@@ -1,5 +1,6 @@
 """叮叮智能 - 传感器实体"""
 import logging
+from datetime import datetime
 
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass
 from homeassistant.config_entries import ConfigEntry
@@ -11,7 +12,9 @@ from homeassistant.core import HomeAssistant, Event
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from . import (
+    DEFAULT_HISTORY_HOURS,
     DOMAIN,
+    HISTORY_CACHE_MAX_RECORDS,
     DingDingCoordinator,
     EVENT_ALARM,
     EVENT_DOOR_CALL,
@@ -20,7 +23,7 @@ from . import (
     EVENT_DOOR_UNLOCK,
 )
 from .entity import DingDingEntity
-from .lock import UNLOCK_METHOD_NAMES
+from .event_rules import UNLOCK_METHOD_NAMES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +46,7 @@ async def async_setup_entry(
         entities.extend(
             [
                 LastUnlockSensor(coordinator, uid, name),
+                UnlockHistorySensor(coordinator, uid, name),
                 DeviceStatusSensor(coordinator, uid, name),
                 DeviceBatterySensor(coordinator, uid, name),
                 DeviceWifiSignalSensor(coordinator, uid, name),
@@ -55,9 +59,13 @@ async def async_setup_entry(
     async_add_entities(entities)
 
     def handle_unlock_event(event: Event):
-        """处理开门事件并延迟刷新设备电量/信号"""
+        """处理开门事件：更新最新开锁状态、写入历史缓存并延迟刷新设备信息/云端历史"""
         coordinator.update_unlock_event(event.data)
+        coordinator.record_push_unlock(event.data)
         coordinator.schedule_refresh()
+        uid = event.data.get("uid")
+        if uid:
+            coordinator.schedule_history_refresh(uid, delay=6.0)
 
     def handle_online_event(event: Event):
         """处理设备上线/门铃唤醒事件并延迟刷新设备电量/信号"""
@@ -108,9 +116,17 @@ class LastUnlockSensor(DingDingEntity, SensorEntity):
         event = self.coordinator.last_unlock_events.get(self._uid)
         if event:
             method = event.get("method", "unknown")
-            method_display = UNLOCK_METHOD_NAMES.get(method, method)
+            method_display = event.get("method_name") or UNLOCK_METHOD_NAMES.get(method, method)
+            summary = event.get("summary")
+            if summary:
+                return summary
+            user_name = event.get("user_name")
+            if user_name:
+                return f"{method_display} - {user_name}"
             message = event.get("message", "")
-            return f"{method_display}: {message}" if message else method_display
+            if message:
+                return message if method_display in message else f"{method_display}: {message}"
+            return method_display
         return "无记录"
 
     @property
@@ -118,13 +134,109 @@ class LastUnlockSensor(DingDingEntity, SensorEntity):
         """获取额外属性"""
         event = self.coordinator.last_unlock_events.get(self._uid)
         if event:
-            return {
-                "method": event.get("method"),
+            method = event.get("method")
+            attrs = {
+                "method": method,
+                "method_name": event.get("method_name") or UNLOCK_METHOD_NAMES.get(method, ""),
                 "message": event.get("message"),
                 "alert": event.get("alert"),
                 "name": event.get("name"),
+                "user_name": event.get("user_name", ""),
+                "event_device": event.get("event_device", ""),
+                "event_type": event.get("event_type", ""),
+                "content": event.get("content", ""),
+                "push_type": event.get("push_type", ""),
+                "event_guid": event.get("event_guid", ""),
+                "time_stamp": event.get("time_stamp", 0),
+                "img_url": event.get("img_url", ""),
             }
+            return attrs
         return {}
+
+
+class UnlockHistorySensor(DingDingEntity, SensorEntity):
+    """开锁历史记录传感器（包含用户密码开锁、刷卡开锁等）"""
+
+    def __init__(self, coordinator: DingDingCoordinator, uid: str, name: str):
+        super().__init__(coordinator, uid, name)
+        self._attr_unique_id = f"{DOMAIN}_{uid}_unlock_history"
+        self._attr_name = f"{name} 开锁记录"
+        self._attr_icon = "mdi:history"
+
+    def _history_bucket(self) -> dict:
+        return self.coordinator.unlock_history.get(self._uid) or {}
+
+    @property
+    def native_value(self):
+        """最新一条开锁记录摘要"""
+        records = self._history_bucket().get("records") or []
+        if not records:
+            return "无记录"
+        latest = records[0]
+        return latest.get("message") or latest.get("method_name") or "无记录"
+
+    async def async_update(self):
+        """手动刷新（如调用 homeassistant.update_entity）时重新拉取最近 24 小时记录"""
+        await self.coordinator.async_refresh_unlock_history(
+            self._uid,
+            hours=DEFAULT_HISTORY_HOURS,
+            limit=HISTORY_CACHE_MAX_RECORDS,
+        )
+
+    @staticmethod
+    def _compact_record(record: dict) -> dict:
+        return {
+            "record_id": record.get("record_id"),
+            "time": record.get("time"),
+            "time_stamp": record.get("time_stamp"),
+            "method": record.get("method"),
+            "method_name": record.get("method_name"),
+            "user_name": record.get("user_name"),
+            "message": record.get("message"),
+            "source": record.get("source"),
+            "has_image": record.get("has_image"),
+            "event_type": record.get("event_type"),
+            "content": record.get("content"),
+            "event_guid": record.get("event_guid"),
+        }
+
+    @property
+    def extra_state_attributes(self):
+        """开锁记录列表与统计（含用户密码开锁/刷卡开锁）"""
+        bucket = self._history_bucket()
+        records = bucket.get("records") or []
+        updated_at = bucket.get("updated_at")
+        if isinstance(updated_at, (int, float)):
+            try:
+                updated_at = (
+                    datetime.fromtimestamp(updated_at)
+                    .astimezone()
+                    .isoformat(timespec="seconds")
+                )
+            except (OverflowError, OSError, ValueError):
+                updated_at = str(updated_at)
+
+        attrs = {
+            "uid": self._uid,
+            "count": len(records),
+            "records": [self._compact_record(r) for r in records],
+            "updated_at": updated_at,
+            "start_time": bucket.get("start_time"),
+            "end_time": bucket.get("end_time"),
+        }
+        if bucket.get("error"):
+            attrs["error"] = bucket["error"]
+        if records:
+            latest = records[0]
+            attrs["last_unlock_time"] = latest.get("time")
+            attrs["last_unlock_method"] = latest.get("method_name")
+            attrs["last_unlock_user"] = latest.get("user_name")
+            method_counts: dict = {}
+            for rec in records:
+                key = rec.get("method") or "unknown"
+                method_counts[key] = method_counts.get(key, 0) + 1
+            attrs["method_counts"] = method_counts
+        return attrs
 
 
 class DeviceStatusSensor(DingDingEntity, SensorEntity):

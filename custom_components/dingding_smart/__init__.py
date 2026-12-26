@@ -15,7 +15,7 @@ import threading
 import time
 import random
 import platform
-from datetime import timedelta
+from datetime import datetime, timedelta
 from dataclasses import dataclass
 from typing import Any, Callable, Optional, Dict
 
@@ -28,10 +28,28 @@ from homeassistant.const import (
     CONF_USERNAME,
     Platform,
 )
-from homeassistant.core import HomeAssistant, Event, HomeAssistantError
+from homeassistant.core import (
+    HomeAssistant,
+    Event,
+    HomeAssistantError,
+    ServiceCall,
+)
 from homeassistant.helpers import config_validation as cv
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.util import dt as dt_util
+
+try:  # Home Assistant 2023.7+ 支持服务返回值
+    from homeassistant.core import SupportsResponse
+except ImportError:  # pragma: no cover - 兼容旧版 HA
+    SupportsResponse = None
+
+from .event_rules import (
+    UNLOCK_METHOD_NAMES,
+    parse_history_items,
+    parse_push_event,
+    record_from_push_event,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -43,6 +61,17 @@ PLATFORMS = [
     Platform.CAMERA,
     Platform.EVENT,
 ]
+
+# 服务名称
+SERVICE_GET_UNLOCK_HISTORY = "get_unlock_history"
+
+# 历史记录默认查询窗口 / 条数
+DEFAULT_HISTORY_HOURS = 24
+MAX_HISTORY_HOURS = 24 * 30
+DEFAULT_HISTORY_LIMIT = 50
+MAX_HISTORY_LIMIT = 200
+# 传感器缓存的最大开锁记录数
+HISTORY_CACHE_MAX_RECORDS = 30
 
 # 配置常量
 CONF_SERVER_REGION = "server_region"
@@ -293,6 +322,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry):
     # 启动推送监听
     await push_listener.async_start()
 
+    # 注册开锁历史查询服务（域级，仅需注册一次）
+    _async_register_services(hass)
+
+    # 启动后延迟加载最近 7 天开锁历史（不阻塞 HA 启动）
+    hass.async_create_task(coordinator.async_initial_history_load())
+
     return True
 
 
@@ -305,6 +340,7 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry):
         if coordinator._refresh_timer is not None:
             coordinator._refresh_timer.cancel()
             coordinator._refresh_timer = None
+        coordinator.cancel_history_timers()
         await data["push"].async_stop()
         await data["api"].close()
 
@@ -486,6 +522,70 @@ class DingDingAPI:
             return result["token"]
         _LOGGER.error("获取设备连接令牌失败 HTTP %s: %s", status, text[:200])
         return None
+
+    @staticmethod
+    def _extract_history_items(result: Any) -> list[dict]:
+        """从历史消息接口响应中提取 data 列表"""
+        if isinstance(result, list):
+            return [x for x in result if isinstance(x, dict)]
+        if not isinstance(result, dict):
+            return []
+        data = result.get("data")
+        if data is None and isinstance(result.get("resultData"), dict):
+            data = result["resultData"].get("data")
+        if isinstance(data, list):
+            return [x for x in data if isinstance(x, dict)]
+        return []
+
+    async def get_event_history(
+        self,
+        start_time: int,
+        end_time: int,
+        page: int = 0,
+        page_number: int = 50,
+        raw_time: Optional[int] = None,
+    ) -> tuple[bool, list[dict], str]:
+        """获取云端历史消息（官方 App 消息页接口）
+
+        POST v1/api/user/app/event/time/stamp
+        body: {raw_time, start_time, end_time, page, page_number}
+        返回 (ok, items, error_message)
+        """
+        url = f"{self.api_host}v1/api/user/app/event/time/stamp"
+        start_ts = int(start_time)
+        end_ts = int(end_time)
+        if raw_time is None:
+            # 官方 App 的 raw_time 为所选日期当天 0 点时间戳，这里按开始时间计算
+            try:
+                raw_time = int(
+                    datetime.fromtimestamp(start_ts)
+                    .replace(hour=0, minute=0, second=0, microsecond=0)
+                    .timestamp()
+                )
+            except (OverflowError, OSError, ValueError):
+                raw_time = start_ts
+
+        payload = {
+            "raw_time": int(raw_time),
+            "start_time": start_ts,
+            "end_time": end_ts,
+            "page": int(page),
+            "page_number": max(1, min(int(page_number), 100)),
+        }
+        status, result, text = await self._request_with_token(
+            "POST", url, payload, timeout=15.0
+        )
+        if status == 0:
+            return False, [], text or "网络请求失败"
+        if not (200 <= status < 300):
+            msg = ""
+            if isinstance(result, dict):
+                msg = str(result.get("message") or result.get("msg") or "")
+            if not msg:
+                msg = (text or "")[:200]
+            return False, [], f"HTTP {status}: {msg}"
+        items = self._extract_history_items(result)
+        return True, items, ""
 
     @staticmethod
     def _create_iot_ssl_context() -> ssl.SSLContext:
@@ -1165,109 +1265,98 @@ class PushListener:
             _LOGGER.error("数据解码失败")
 
     def _handle_push_info(self, push_info: dict):
-        """处理推送信息（在Home Assistant事件循环中）"""
-        event_type = push_info.get("type")
-        uid = push_info.get("uid")
-        message = push_info.get("message", "")
-        alert = push_info.get("alert", "")
-        name = push_info.get("name", "")
-        other = push_info.get("other", "")
+        """处理推送信息（在Home Assistant事件循环中）
 
-        # 检查aps字段中的消息内容
-        if "aps" in push_info:
-            aps = push_info.get("aps", {})
-            if message == "" and "message" in aps:
-                message = aps.get("message", "")
-            if alert == "" and "alert" in aps:
-                alert = aps.get("alert", "")
-            if name == "" and "name" in aps:
-                name = aps.get("name", "")
-            if other == "" and "other" in aps:
-                other = aps.get("other", "")
+        推送规则（App 1.6.5.9 解包）：
+        - type=2 指纹开锁、type=3 用户密码开锁（旧版独立推送类型）
+        - type=6 门锁事件：info 为 Base64(JSON) 的 LockEventInfo，
+          event_device=LOCK_PUSH/BLE_PUSH 时 event_type/content 按十六进制解析，
+          event_type=21(0x15) 为开锁，content=1 用户密码开锁、content=2 刷卡开锁；
+          event_device=LOCK（旧版）时 event_type="10" 为开锁，content="01" 用户密码、"02" 刷卡。
+          无结构化 info 时再回退到 message/alert 文案识别。
+        """
+        if not isinstance(push_info, dict):
+            return
 
-        img_url = decode_image_url(other)
+        parsed = parse_push_event(push_info)
+        event_type = parsed.get("push_type") or str(push_info.get("type") or "")
+        uid = parsed.get("uid")
+        message = parsed.get("message", "")
+        alert = parsed.get("alert", "")
+        name = parsed.get("name", "")
+        img_url = parsed.get("img_url", "")
 
         # 过滤设备UID
         if self.device_uid and uid != self.device_uid:
             return
 
-        _LOGGER.info("处理推送事件: type=%s, uid=%s, message=%s, alert=%s, name=%s", event_type, uid, message, alert, name)
+        _LOGGER.info(
+            "处理推送事件: type=%s, uid=%s, message=%s, alert=%s, kind=%s, method=%s, user=%s",
+            event_type,
+            uid,
+            message,
+            alert,
+            parsed.get("kind"),
+            parsed.get("method"),
+            parsed.get("user_name"),
+        )
 
-        # 触发Home Assistant事件
-        if event_type == PUSH_TYPE_FINGERPRINT_UNLOCK:
-            _LOGGER.info("触发指纹开锁事件: %s", EVENT_DOOR_UNLOCK)
-            self._fire_event(
-                EVENT_DOOR_UNLOCK,
-                {
-                    "uid": uid,
-                    "method": "fingerprint",
-                    "message": message,
-                    "alert": alert,
-                    "name": name,
-                },
-            )
-        elif event_type == PUSH_TYPE_PASSWORD_UNLOCK:
-            _LOGGER.info("触发密码开锁事件: %s", EVENT_DOOR_UNLOCK)
-            self._fire_event(
-                EVENT_DOOR_UNLOCK,
-                {
-                    "uid": uid,
-                    "method": "password",
-                    "message": message,
-                    "alert": alert,
-                    "name": name,
-                },
-            )
-        elif event_type == PUSH_TYPE_LOCK:
-            # 门锁事件 - 从message或alert中判断是关锁还是各类开锁方式（支持中英文）
-            combined_message = f"{message} {alert}"
-            if (
-                "关锁" in combined_message
-                or "反锁" in combined_message
-                or "Door Locked" in combined_message
-                or "Back Locking" in combined_message
-            ):
-                self._fire_event(
-                    EVENT_DOOR_LOCK,
-                    {
-                        "uid": uid,
-                        "message": message,
-                        "alert": alert,
-                        "name": name,
-                    },
-                )
-                return
+        common_data = {
+            "uid": uid,
+            "push_type": event_type,
+            "message": message,
+            "alert": alert,
+            "name": name,
+            "img_url": img_url,
+            "event_device": parsed.get("event_device", ""),
+            "event_type": parsed.get("event_type", ""),
+            "event_type_value": parsed.get("event_type_value"),
+            "content": parsed.get("content", ""),
+            "content_value": parsed.get("content_value"),
+            "event_guid": parsed.get("event_guid", ""),
+            "user_id": parsed.get("user_id", 0),
+            "user_name": parsed.get("user_name", ""),
+            "time_stamp": parsed.get("time_stamp", 0),
+        }
 
-            unlock_method = "lock"
-            if "指纹开锁" in combined_message or "Finger Unlock" in combined_message:
-                unlock_method = "fingerprint"
-            elif "人脸解锁" in combined_message or "人脸开锁" in combined_message or "Face" in combined_message:
-                unlock_method = "face"
-            elif "临时密码" in combined_message or "Temporary Password" in combined_message:
-                unlock_method = "temp_password"
-            elif "密码开锁" in combined_message or "Password Unlock" in combined_message:
-                unlock_method = "password"
-            elif "远程开锁" in combined_message or "Remote" in combined_message:
-                unlock_method = "remote"
-            elif "卡开锁" in combined_message or "Card Unlock" in combined_message:
-                unlock_method = "card"
-            elif "钥匙开锁" in combined_message or "Key Unlock" in combined_message:
-                unlock_method = "key"
-            elif "门内开锁" in combined_message or "Inside Unlock" in combined_message:
-                unlock_method = "inside_lock"
-
-            self._fire_event(
-                EVENT_DOOR_UNLOCK,
-                {
-                    "uid": uid,
-                    "method": unlock_method,
-                    "message": message,
-                    "alert": alert,
-                    "name": name,
-                    "img_url": img_url,
-                },
+        # 1) 结构化事件或旧版 type=2/3 判定为开锁
+        if parsed.get("is_unlock"):
+            method = parsed.get("method") or "unlock"
+            method_name = parsed.get("method_name") or UNLOCK_METHOD_NAMES.get(method, "开锁")
+            user_name = parsed.get("user_name", "")
+            summary = parsed.get("summary") or (
+                f"{method_name} - {user_name}" if user_name else method_name
             )
-        elif event_type == PUSH_TYPE_CALL:
+            event_data = {
+                **common_data,
+                "method": method,
+                "method_name": method_name,
+                "summary": summary,
+                "is_unlock": True,
+                "kind": "unlock",
+            }
+            _LOGGER.info("触发开锁事件: %s (%s)", EVENT_DOOR_UNLOCK, summary)
+            self._fire_event(EVENT_DOOR_UNLOCK, event_data)
+            return
+
+        # 2) 结构化事件判定为关锁/反锁
+        kind = parsed.get("kind")
+        if event_type == PUSH_TYPE_LOCK and kind in ("lock", "back_lock"):
+            method = parsed.get("method") or kind
+            method_name = parsed.get("method_name") or UNLOCK_METHOD_NAMES.get(method, "")
+            event_data = {
+                **common_data,
+                "method": method,
+                "method_name": method_name,
+                "kind": kind,
+                "summary": method_name,
+            }
+            _LOGGER.info("触发关锁事件: %s (%s)", EVENT_DOOR_LOCK, method_name)
+            self._fire_event(EVENT_DOOR_LOCK, event_data)
+            return
+
+        # 3) 其他推送类型
+        if event_type == PUSH_TYPE_CALL:
             self._fire_event(
                 EVENT_DOOR_CALL,
                 {
@@ -1315,6 +1404,15 @@ class PushListener:
                     "name": name,
                     "img_url": img_url,
                 },
+            )
+        elif event_type == PUSH_TYPE_LOCK:
+            _LOGGER.warning(
+                "门锁推送(type=6)未能识别事件类型: device=%s event_type=%s content=%s message=%s alert=%s",
+                parsed.get("event_device"),
+                parsed.get("event_type"),
+                parsed.get("content"),
+                message,
+                alert,
             )
 
     def _fire_event(self, event_type: str, event_data: dict):
@@ -1507,6 +1605,10 @@ class DingDingCoordinator(DataUpdateCoordinator):
         self.devices = []
         self.last_unlock_events: Dict[str, dict] = {}
         self._refresh_timer = None
+        # 每台设备的开锁历史缓存: uid -> {records, updated_at, start_time, end_time, error}
+        self.unlock_history: Dict[str, dict] = {}
+        self._history_timers: Dict[str, Any] = {}
+        self._history_refreshing: set[str] = set()
 
         super().__init__(
             hass,
@@ -1569,3 +1671,452 @@ class DingDingCoordinator(DataUpdateCoordinator):
             self.hass.loop.call_soon_threadsafe(
                 lambda: self.async_update_listeners()
             )
+
+    # ------------------------------------------------------------------
+    # 开锁历史记录
+    # ------------------------------------------------------------------
+    @staticmethod
+    def _new_history_bucket() -> dict:
+        return {
+            "records": [],
+            "updated_at": None,
+            "start_time": None,
+            "end_time": None,
+            "error": "",
+        }
+
+    def _merge_history_records(
+        self,
+        uid: str,
+        new_records: list[dict],
+        meta: Optional[dict] = None,
+        replace: bool = False,
+    ) -> list[dict]:
+        """合并历史记录并去重（推送与历史接口同一事件 record_id 可能不同）"""
+        bucket = self.unlock_history.setdefault(uid, self._new_history_bucket())
+        candidates = list(new_records or [])
+        if not replace:
+            candidates += list(bucket.get("records") or [])
+
+        candidates = [r for r in candidates if isinstance(r, dict)]
+        candidates.sort(key=lambda r: r.get("time_stamp") or 0, reverse=True)
+
+        merged: list[dict] = []
+        for rec in candidates:
+            if rec.get("uid") and rec.get("uid") != uid:
+                continue
+            ts = rec.get("time_stamp") or 0
+            rec_id = rec.get("record_id") or ""
+            dup_index = None
+            for idx, prev in enumerate(merged):
+                prev_ts = prev.get("time_stamp") or 0
+                same_id = bool(rec_id) and prev.get("record_id") == rec_id
+                same_event = (
+                    ts > 0
+                    and abs(prev_ts - ts) <= 2
+                    and prev.get("method") == rec.get("method")
+                    and bool(prev.get("is_unlock")) == bool(rec.get("is_unlock"))
+                )
+                if same_id or same_event:
+                    dup_index = idx
+                    break
+            if dup_index is None:
+                merged.append(rec)
+            else:
+                prev = merged[dup_index]
+                # 历史接口返回的字段更完整，替换推送时生成的临时记录
+                if prev.get("source") == "push" and rec.get("source") == "history":
+                    merged[dup_index] = rec
+
+        merged.sort(key=lambda r: r.get("time_stamp") or 0, reverse=True)
+        merged = merged[:HISTORY_CACHE_MAX_RECORDS]
+        bucket["records"] = merged
+        if meta:
+            for key in ("updated_at", "start_time", "end_time", "error"):
+                if key in meta:
+                    bucket[key] = meta[key]
+        return merged
+
+    def record_push_unlock(self, event_data: dict) -> None:
+        """将实时开锁推送立即写入历史缓存（随后会异步回查云端刷新用户信息）"""
+        uid = event_data.get("uid")
+        if not uid:
+            return
+        record = record_from_push_event(event_data)
+        self._merge_history_records(
+            uid,
+            [record],
+            meta={"error": "", "updated_at": int(time.time())},
+        )
+        self.hass.loop.call_soon_threadsafe(lambda: self.async_update_listeners())
+
+    def set_unlock_history(
+        self,
+        uid: str,
+        records: list[dict],
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+        error: str = "",
+    ) -> None:
+        """用云端查询结果更新指定设备的开锁历史缓存"""
+        meta = {
+            "updated_at": int(time.time()),
+            "start_time": start_time,
+            "end_time": end_time,
+            "error": error,
+        }
+        self._merge_history_records(uid, records, meta=meta, replace=True)
+        self.hass.loop.call_soon_threadsafe(lambda: self.async_update_listeners())
+
+    async def async_refresh_unlock_history(
+        self,
+        uid: str,
+        hours: int = DEFAULT_HISTORY_HOURS,
+        limit: int = HISTORY_CACHE_MAX_RECORDS,
+        start_time: Optional[int] = None,
+        end_time: Optional[int] = None,
+    ) -> dict:
+        """查询云端历史消息并缓存该设备的开锁记录"""
+        now = int(time.time())
+        end_ts = int(end_time) if end_time else now
+        start_ts = int(start_time) if start_time else end_ts - int(hours * 3600)
+
+        page_size = max(20, min(int(limit) * 2, 100))
+        ok, items, err = await self.api.get_event_history(
+            start_ts, end_ts, page=0, page_number=page_size
+        )
+        bucket = self.unlock_history.setdefault(uid, self._new_history_bucket())
+        if not ok:
+            bucket["error"] = err
+            self.hass.loop.call_soon_threadsafe(lambda: self.async_update_listeners())
+            return {
+                "ok": False,
+                "error": err,
+                "records": list(bucket.get("records") or []),
+                "start_time": start_ts,
+                "end_time": end_ts,
+            }
+
+        records = [r for r in parse_history_items(items, uid=uid) if r.get("is_unlock")]
+        if limit:
+            records = records[: int(limit)]
+        # 保留尚未被云端历史返回的近期推送记录（云端入库可能有延迟），
+        # 同一事件在 _merge_history_records 中会替换为字段更完整的 history 记录
+        existing_records = list(bucket.get("records") or [])
+        pending_push = [
+            r
+            for r in existing_records
+            if r.get("source") == "push"
+            and (r.get("time_stamp") or 0) >= start_ts
+            and r.get("is_unlock")
+        ]
+        self.set_unlock_history(
+            uid, records + pending_push, start_ts, end_ts, error=""
+        )
+        return {
+            "ok": True,
+            "error": "",
+            "records": self.unlock_history.get(uid, {}).get("records", records),
+            "start_time": start_ts,
+            "end_time": end_ts,
+        }
+
+    def schedule_history_refresh(self, uid: str, delay: float = 6.0) -> None:
+        """开锁推送到达后延迟回查云端历史，补齐用户名/抓拍图等字段"""
+
+        def _do_schedule() -> None:
+            timer = self._history_timers.get(uid)
+            if timer is not None:
+                try:
+                    timer.cancel()
+                except Exception:
+                    pass
+            self._history_timers[uid] = self.hass.loop.call_later(
+                delay,
+                lambda: self.hass.async_create_task(self._async_run_history_refresh(uid)),
+            )
+
+        self.hass.loop.call_soon_threadsafe(_do_schedule)
+
+    async def _async_run_history_refresh(self, uid: str) -> None:
+        self._history_timers.pop(uid, None)
+        if uid in self._history_refreshing:
+            return
+        self._history_refreshing.add(uid)
+        try:
+            await self.async_refresh_unlock_history(
+                uid, hours=DEFAULT_HISTORY_HOURS, limit=HISTORY_CACHE_MAX_RECORDS
+            )
+        except Exception as err:
+            _LOGGER.debug("刷新设备 %s 开锁历史失败: %s", uid, err)
+        finally:
+            self._history_refreshing.discard(uid)
+
+    async def async_initial_history_load(self, delay: float = 5.0) -> None:
+        """HA 启动后延迟加载每台设备最近 7 天的开锁记录"""
+        try:
+            await asyncio.sleep(delay)
+            for device in list(self.devices):
+                uid = device.get("uid")
+                if not uid:
+                    continue
+                try:
+                    await self.async_refresh_unlock_history(uid, hours=24 * 7, limit=20)
+                except Exception as err:
+                    _LOGGER.debug("加载设备 %s 开锁历史失败: %s", uid, err)
+        except asyncio.CancelledError:
+            raise
+        except Exception as err:
+            _LOGGER.debug("初始加载开锁历史异常: %s", err)
+
+    def cancel_history_timers(self) -> None:
+        """卸载时取消未执行的历史刷新定时器"""
+        for timer in list(self._history_timers.values()):
+            try:
+                timer.cancel()
+            except Exception:
+                pass
+        self._history_timers.clear()
+
+
+# ---------------------------------------------------------------------------
+# 服务：查看开锁历史记录
+# ---------------------------------------------------------------------------
+def _parse_history_time(value: Any) -> int:
+    """解析服务参数时间：支持 Unix 时间戳（秒）或 ISO 时间字符串"""
+    if isinstance(value, bool):
+        raise vol.Invalid("无效的时间格式")
+    if isinstance(value, (int, float)):
+        return int(value)
+    text = str(value).strip()
+    if not text:
+        raise vol.Invalid("时间不能为空")
+    if text.isdigit():
+        return int(text)
+    parsed = dt_util.parse_datetime(text)
+    if parsed is None:
+        raise vol.Invalid(f"无法解析时间: {value}")
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=dt_util.DEFAULT_TIME_ZONE)
+    return int(parsed.timestamp())
+
+
+SERVICE_GET_UNLOCK_HISTORY_SCHEMA = vol.Schema(
+    {
+        vol.Optional("uid"): cv.string,
+        vol.Optional("hours", default=DEFAULT_HISTORY_HOURS): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=MAX_HISTORY_HOURS)
+        ),
+        vol.Optional("start_time"): vol.Any(
+            vol.All(vol.Coerce(int), vol.Range(min=0)), cv.string
+        ),
+        vol.Optional("end_time"): vol.Any(
+            vol.All(vol.Coerce(int), vol.Range(min=0)), cv.string
+        ),
+        vol.Optional("limit", default=DEFAULT_HISTORY_LIMIT): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=MAX_HISTORY_LIMIT)
+        ),
+        vol.Optional("only_unlock", default=True): cv.boolean,
+        vol.Optional("methods"): vol.All(
+            cv.ensure_list, [vol.In(list(UNLOCK_METHOD_NAMES.keys()))]
+        ),
+    }
+)
+
+
+def _iter_coordinators(hass: HomeAssistant):
+    """遍历当前已加载的叮叮智能协调器"""
+    data = hass.data.get(DOMAIN) or {}
+    for entry_data in data.values():
+        if isinstance(entry_data, dict) and "coordinator" in entry_data:
+            yield entry_data["coordinator"]
+
+
+def _coordinator_uid_names(coordinator: DingDingCoordinator) -> Dict[str, str]:
+    names: Dict[str, str] = {}
+    for device in coordinator.devices or []:
+        uid = device.get("uid")
+        if uid:
+            names[str(uid)] = str(device.get("name") or uid)
+    return names
+
+
+async def _fetch_history_items(
+    api: DingDingAPI,
+    start_ts: int,
+    end_ts: int,
+    limit: int,
+) -> tuple[bool, list[dict], str]:
+    """分页拉取历史消息（去重，最多拉取 limit*3 条供过滤）"""
+    target = max(int(limit) * 3, 100)
+    page_size = min(50, max(20, limit))
+    max_pages = 6
+    collected: list[dict] = []
+    seen_keys: set[str] = set()
+    page = 0
+    last_error = ""
+
+    while page < max_pages and len(collected) < target:
+        ok, items, err = await api.get_event_history(
+            start_ts, end_ts, page=page, page_number=page_size
+        )
+        if not ok:
+            last_error = err
+            if collected:
+                break
+            return False, [], err
+        if not items:
+            break
+        added = 0
+        for item in items:
+            key = str(
+                item.get("event_guid")
+                or f"{item.get('id', '')}-{item.get('type', '')}-{item.get('time_stamp', '')}"
+            )
+            if key in seen_keys:
+                continue
+            seen_keys.add(key)
+            collected.append(item)
+            added += 1
+        if len(items) < page_size or added == 0:
+            break
+        page += 1
+
+    return True, collected, last_error
+
+
+async def _handle_get_unlock_history(hass: HomeAssistant, call: ServiceCall) -> dict:
+    """服务处理：查看开锁历史记录（默认只返回开锁记录，含用户密码/刷卡开锁）"""
+    coordinators = list(_iter_coordinators(hass))
+    if not coordinators:
+        raise HomeAssistantError("叮叮智能尚未配置或未加载")
+
+    uid_filter = str(call.data.get("uid") or "").strip() or None
+    limit = int(call.data.get("limit", DEFAULT_HISTORY_LIMIT))
+    hours = int(call.data.get("hours", DEFAULT_HISTORY_HOURS))
+    only_unlock = bool(call.data.get("only_unlock", True))
+    methods = call.data.get("methods")
+    methods_set = set(methods) if methods else None
+
+    now = int(time.time())
+    try:
+        end_raw = call.data.get("end_time")
+        start_raw = call.data.get("start_time")
+        end_ts = (
+            _parse_history_time(end_raw)
+            if end_raw not in (None, "")
+            else now
+        )
+        start_ts = (
+            _parse_history_time(start_raw)
+            if start_raw not in (None, "")
+            else end_ts - hours * 3600
+        )
+    except vol.Invalid as err:
+        raise HomeAssistantError(f"时间参数无效: {err}") from err
+    if start_ts >= end_ts:
+        raise HomeAssistantError("start_time 必须早于 end_time")
+
+    # 确定要查询的设备
+    targets: list[tuple[DingDingCoordinator, list[str]]] = []
+    if uid_filter:
+        for coordinator in coordinators:
+            names = _coordinator_uid_names(coordinator)
+            if uid_filter in names:
+                targets.append((coordinator, [uid_filter]))
+                break
+        if not targets:
+            raise HomeAssistantError(f"未找到设备: {uid_filter}")
+    else:
+        for coordinator in coordinators:
+            uids = list(_coordinator_uid_names(coordinator).keys())
+            if uids:
+                targets.append((coordinator, uids))
+        if not targets:
+            raise HomeAssistantError("当前账号下没有可用设备")
+
+    all_records: list[dict] = []
+    uid_names: Dict[str, str] = {}
+    errors: list[str] = []
+
+    for coordinator, uids in targets:
+        names = _coordinator_uid_names(coordinator)
+        uid_names.update(names)
+        uid_set = set(uids)
+
+        ok, items, err = await _fetch_history_items(
+            coordinator.api, start_ts, end_ts, limit
+        )
+        if not ok:
+            errors.append(err or "查询失败")
+            continue
+
+        parsed_records = parse_history_items(items)
+        # 只保留当前账号设备的事件
+        parsed_records = [
+            r
+            for r in parsed_records
+            if not r.get("uid") or r.get("uid") in uid_set
+        ]
+
+        # 更新缓存（始终缓存窗口内全部开锁记录，不受 methods/only_unlock 过滤影响）
+        for one_uid in uids:
+            unlock_records = [
+                r
+                for r in parsed_records
+                if (not r.get("uid") or r.get("uid") == one_uid) and r.get("is_unlock")
+            ]
+            coordinator.set_unlock_history(
+                one_uid,
+                unlock_records[:HISTORY_CACHE_MAX_RECORDS],
+                start_ts,
+                end_ts,
+                error="",
+            )
+
+        filtered = parsed_records
+        if only_unlock:
+            filtered = [r for r in filtered if r.get("is_unlock")]
+        if methods_set is not None:
+            filtered = [r for r in filtered if r.get("method") in methods_set]
+        all_records.extend(filtered)
+
+    if not all_records and errors:
+        raise HomeAssistantError(f"获取开锁历史失败: {'; '.join(errors)}")
+
+    all_records.sort(key=lambda r: r.get("time_stamp") or 0, reverse=True)
+    all_records = all_records[:limit]
+    for rec in all_records:
+        rec["device_name"] = uid_names.get(str(rec.get("uid") or ""), "")
+
+    result = {
+        "count": len(all_records),
+        "start_time": start_ts,
+        "end_time": end_ts,
+        "updated_at": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "records": all_records,
+    }
+    if uid_filter:
+        result["uid"] = uid_filter
+    if errors:
+        result["warning"] = "; ".join(errors)
+    return result
+
+
+def _async_register_services(hass: HomeAssistant) -> None:
+    """注册开锁历史查询服务（幂等）"""
+    if hass.services.has_service(DOMAIN, SERVICE_GET_UNLOCK_HISTORY):
+        return
+    kwargs: Dict[str, Any] = {"schema": SERVICE_GET_UNLOCK_HISTORY_SCHEMA}
+    if SupportsResponse is not None:
+        kwargs["supports_response"] = SupportsResponse.ONLY
+
+    async def _service_handler(call: ServiceCall) -> dict:
+        return await _handle_get_unlock_history(hass, call)
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_GET_UNLOCK_HISTORY,
+        _service_handler,
+        **kwargs,
+    )

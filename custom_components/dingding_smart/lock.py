@@ -16,6 +16,7 @@ from . import (
     EVENT_DOOR_UNLOCK,
 )
 from .entity import DingDingEntity
+from .event_rules import UNLOCK_METHOD_NAMES
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -25,18 +26,6 @@ UNLOCKING_TIMEOUT = 60
 DOORBELL_WAKE_WINDOW = 60
 # 真实开锁成功后保持"已开启"状态，自动恢复"已关闭"的延迟时间（秒）
 AUTO_LOCK_DELAY = 15
-
-UNLOCK_METHOD_NAMES = {
-    "fingerprint": "指纹开锁",
-    "face": "人脸解锁",
-    "password": "密码开锁",
-    "temp_password": "临时密码开锁",
-    "remote": "远程开锁",
-    "card": "刷卡开锁",
-    "key": "钥匙开锁",
-    "inside_lock": "门内开锁",
-    "lock": "门锁开锁",
-}
 
 
 async def async_setup_entry(
@@ -79,6 +68,7 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._last_unlock_method: Optional[str] = None
         self._last_unlock_message: Optional[str] = None
         self._last_unlock_alert: Optional[str] = None
+        self._last_unlock_extra: Dict[str, Any] = {}
         self._cancel_timer = None
 
     @property
@@ -98,7 +88,11 @@ class DingDingLock(DingDingEntity, LockEntity):
 
     @callback
     def _mark_unlocked(
-        self, method_display: str, message: str = "", alert: str = ""
+        self,
+        method_display: str,
+        message: str = "",
+        alert: str = "",
+        extra: Optional[Dict[str, Any]] = None,
     ) -> None:
         """标记门锁已真实开锁，并在 15 秒后自动恢复为已关闭"""
         self._cancel_active_timer()
@@ -110,30 +104,48 @@ class DingDingLock(DingDingEntity, LockEntity):
         self._last_unlock_method = method_display
         self._last_unlock_message = message
         self._last_unlock_alert = alert
+        self._last_unlock_extra = dict(extra or {})
         self.async_write_ha_state()
 
         self._cancel_timer = self.hass.loop.call_later(AUTO_LOCK_DELAY, self._auto_lock)
 
     @callback
     def _handle_door_unlock_event(self, event: Event) -> None:
-        """处理云端真实开门事件"""
+        """处理云端真实开门事件（含用户密码开锁、刷卡开锁等）"""
         if event.data.get("uid") != self._uid:
             return
 
         method = event.data.get("method", "unknown")
         message = event.data.get("message", "")
         alert = event.data.get("alert", "")
-        method_display = UNLOCK_METHOD_NAMES.get(method, method)
+        method_name = event.data.get("method_name") or UNLOCK_METHOD_NAMES.get(method, method)
+        user_name = event.data.get("user_name", "")
 
         _LOGGER.info(
-            "门锁 %s 收到开锁事件: method=%s (%s), message=%s, alert=%s",
+            "门锁 %s 收到开锁事件: method=%s (%s), user=%s, message=%s, alert=%s",
             self._name,
             method,
-            method_display,
+            method_name,
+            user_name,
             message,
             alert,
         )
-        self._mark_unlocked(method_display, message, alert)
+        self._mark_unlocked(
+            method_name,
+            message,
+            alert,
+            extra={
+                "method": method,
+                "method_name": method_name,
+                "user_name": user_name,
+                "event_device": event.data.get("event_device", ""),
+                "event_type": event.data.get("event_type", ""),
+                "content": event.data.get("content", ""),
+                "push_type": event.data.get("push_type", ""),
+                "event_guid": event.data.get("event_guid", ""),
+                "time_stamp": event.data.get("time_stamp", 0),
+            },
+        )
 
     @callback
     def _handle_door_lock_event(self, event: Event) -> None:
@@ -354,4 +366,11 @@ class DingDingLock(DingDingEntity, LockEntity):
             attrs["last_unlock_message"] = self._last_unlock_message
         if self._last_unlock_alert:
             attrs["last_unlock_alert"] = self._last_unlock_alert
+        if self._last_unlock_extra:
+            attrs["last_unlock_method_key"] = self._last_unlock_extra.get("method")
+            attrs["last_unlock_method_name"] = self._last_unlock_extra.get("method_name")
+            attrs["last_unlock_user"] = self._last_unlock_extra.get("user_name") or ""
+            attrs["last_unlock_event_type"] = self._last_unlock_extra.get("event_type") or ""
+            attrs["last_unlock_content"] = self._last_unlock_extra.get("content") or ""
+            attrs["last_unlock_event_device"] = self._last_unlock_extra.get("event_device") or ""
         return attrs

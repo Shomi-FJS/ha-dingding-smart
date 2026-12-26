@@ -33,5 +33,41 @@
         "us": "United States (us)"
       }
     }
+  },
+  "services": {
+    "get_unlock_history": {
+      "name": "View unlock history",
+      "description": "Query DingDing Smart cloud unlock history records (including user password unlock and card unlock) and return the records list.",
+      "fields": {
+        "uid": {
+          "name": "Device UID",
+          "description": "Lock device UID; omit to query all devices under the account"
+        },
+        "hours": {
+          "name": "Recent hours",
+          "description": "Query records from the last N hours (default 24)"
+        },
+        "start_time": {
+          "name": "Start time",
+          "description": "Unix timestamp (seconds) or ISO datetime string; overrides hours"
+        },
+        "end_time": {
+          "name": "End time",
+          "description": "Unix timestamp (seconds) or ISO datetime string; defaults to now"
+        },
+        "limit": {
+          "name": "Limit",
+          "description": "Maximum number of records to return (1-200)"
+        },
+        "only_unlock": {
+          "name": "Unlock records only",
+          "description": "When disabled, also returns lock/back-lock and other lock events"
+        },
+        "methods": {
+          "name": "Unlock method filter",
+          "description": "Only return the given unlock methods, e.g. password (user password unlock) and card (card unlock)"
+        }
+      }
+    }
   }
 }

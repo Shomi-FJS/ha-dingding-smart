@@ -33,5 +33,41 @@
         "us": "美国 (us)"
       }
     }
+  },
+  "services": {
+    "get_unlock_history": {
+      "name": "查看开锁历史",
+      "description": "查询叮叮智能云端开锁历史记录（包含用户密码开锁、刷卡开锁），返回 records 列表。",
+      "fields": {
+        "uid": {
+          "name": "设备 UID",
+          "description": "门锁设备 UID，不填则查询账号下所有设备"
+        },
+        "hours": {
+          "name": "最近小时数",
+          "description": "查询最近 N 小时的记录（默认 24 小时）"
+        },
+        "start_time": {
+          "name": "开始时间",
+          "description": "Unix 时间戳（秒）或 ISO 时间字符串；填写后忽略 hours"
+        },
+        "end_time": {
+          "name": "结束时间",
+          "description": "Unix 时间戳（秒）或 ISO 时间字符串；不填默认当前时间"
+        },
+        "limit": {
+          "name": "返回条数上限",
+          "description": "最多返回多少条记录（1-200）"
+        },
+        "only_unlock": {
+          "name": "仅返回开锁记录",
+          "description": "关闭后同时返回关锁、反锁等其他门锁事件"
+        },
+        "methods": {
+          "name": "开锁方式过滤",
+          "description": "仅返回指定开锁方式，例如只选 password（用户密码开锁）和 card（刷卡开锁）"
+        }
+      }
+    }
   }
 }

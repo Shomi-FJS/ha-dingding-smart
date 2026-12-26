@@ -1,0 +1,96 @@
+get_unlock_history:
+  name: 查看开锁历史
+  description: 查询叮叮智能云端开锁历史记录（包含用户密码开锁、刷卡开锁），返回 records 列表。
+  fields:
+    uid:
+      name: 设备 UID
+      description: 门锁设备 UID，不填则查询账号下所有设备
+      required: false
+      selector:
+        text:
+    hours:
+      name: 最近小时数
+      description: 查询最近 N 小时的记录（默认 24 小时）
+      required: false
+      default: 24
+      selector:
+        number:
+          min: 1
+          max: 720
+          unit_of_measurement: 小时
+    start_time:
+      name: 开始时间
+      description: Unix 时间戳（秒）或 ISO 时间字符串（如 2026-12-26 00:00:00）；填写后忽略 hours
+      required: false
+      selector:
+        text:
+    end_time:
+      name: 结束时间
+      description: Unix 时间戳（秒）或 ISO 时间字符串；不填默认当前时间
+      required: false
+      selector:
+        text:
+    limit:
+      name: 返回条数上限
+      description: 最多返回多少条记录（1-200）
+      required: false
+      default: 50
+      selector:
+        number:
+          min: 1
+          max: 200
+    only_unlock:
+      name: 仅返回开锁记录
+      description: 关闭后同时返回关锁、反锁等其他门锁事件
+      required: false
+      default: true
+      selector:
+        boolean:
+    methods:
+      name: 开锁方式过滤
+      description: 仅返回指定开锁方式，例如只选“用户密码开锁”和“刷卡开锁”
+      required: false
+      selector:
+        select:
+          multiple: true
+          options:
+            - label: 用户密码开锁
+              value: password
+            - label: 刷卡开锁
+              value: card
+            - label: 指纹开锁
+              value: fingerprint
+            - label: 人脸开锁
+              value: face
+            - label: 临时密码开锁
+              value: temp_password
+            - label: 离线密码开锁
+              value: offline_password
+            - label: 遥控开锁
+              value: remote
+            - label: App远程开锁
+              value: app_remote
+            - label: 钥匙开锁
+              value: key
+            - label: 门内开锁
+              value: inside_lock
+            - label: 组合开锁
+              value: combination
+            - label: 瞳孔开锁
+              value: pupil
+            - label: 掌静脉开锁
+              value: palm_vein
+            - label: 指静脉开锁
+              value: finger_vein
+            - label: 掌纹开锁
+              value: palm_print
+            - label: 机械钥匙开锁
+              value: mechanical
+            - label: 虚位密码开锁
+              value: scramble_pin
+            - label: 蓝牙开锁
+              value: bluetooth
+            - label: 关锁
+              value: lock
+            - label: 反锁
+              value: back_lock

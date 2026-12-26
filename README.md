@@ -7,7 +7,8 @@
 - ✅ 门锁设备映射（原生支持 HA `lock` 平台，开锁状态联动，5秒自动上锁）
 - ✅ 设备与实体归入（支持 HA 设备注册表，将门锁、传感器、二进制传感器归入统一设备）
 - ✅ 实时推送监听（基于SSL/TLS）
-- ✅ 开门事件监控（指纹、密码、门内开锁）
+- ✅ 开锁状态推送（结构化解析用户密码开锁、刷卡开锁、指纹、人脸、临时密码等）
+- ✅ 开锁历史记录查看（开锁记录传感器 + `dingding_smart.get_unlock_history` 服务）
 - ✅ 门铃呼叫通知
 - ✅ 设备在线/离线状态
 - ✅ 多种报警事件（PIR移动侦测、低电量、温度报警等）
@@ -119,7 +120,8 @@ dingding_smart:
 | `sensor.{device_name}_battery` | 电池电量 | 设备电池电量百分比 |
 | `sensor.{device_name}_wifi_signal` | WiFi信号 | 设备WiFi信号强度 |
 | `sensor.{device_name}_status` | 设备状态 | 设备当前状态 |
-| `sensor.{device_name}_last_unlock` | 最后开锁 | 最后一次开锁事件信息 |
+| `sensor.{device_name}_last_unlock` | 最后开锁 | 最后一次开锁事件信息（含开锁方式与用户） |
+| `sensor.{device_name}_unlock_history` | 开锁记录 | 最近开锁历史记录列表（默认缓存 30 条，含用户密码开锁、刷卡开锁） |
 | `sensor.{device_name}_online` | 在线状态 | 设备在线状态布尔值 |
 | `sensor.{device_name}_version` | 固件版本 | 设备固件版本信息 |
 | `sensor.{device_name}_uid` | 设备UID | 设备唯一标识符 |
@@ -145,17 +147,37 @@ dingding_smart:
 ```json
 {
   "uid": "device_uid",
-  "method": "fingerprint|password|inside_lock",
+  "method": "password|card|fingerprint|inside_lock",
+  "method_name": "用户密码开锁|刷卡开锁|指纹开锁|门内开锁",
+  "user_name": "张三",
+  "summary": "用户密码开锁 - 张三",
+  "event_device": "LOCK_PUSH",
+  "event_type": "15",
+  "content": "1",
+  "event_guid": "推送guid",
+  "time_stamp": 1766600000,
   "message": "开门消息",
   "alert": "提示信息",
-  "name": "设备名称"
+  "name": "设备名称",
+  "img_url": "抓拍图地址"
 }
 ```
 
-**开锁方法**:
+**开锁方法 (`method`)**:
 - `fingerprint`: 指纹开锁
-- `password`: 密码开锁
+- `password`: 用户密码开锁
+- `card`: 刷卡开锁
+- `face`: 人脸开锁
+- `temp_password`: 临时密码开锁
+- `offline_password`: 离线密码开锁
+- `remote`: 遥控开锁
+- `app_remote`: App远程开锁
+- `key`: 钥匙开锁
 - `inside_lock`: 门内开锁
+- `combination`: 组合开锁
+- `pupil` / `palm_vein` / `finger_vein` / `palm_print` / `mechanical` / `scramble_pin` / `bluetooth`: 其他开锁方式
+
+**关锁事件**: `dingding_smart_door_lock`（`method` 为 `lock` 关锁或 `back_lock` 反锁）
 
 ### 门铃呼叫事件
 
@@ -221,6 +243,89 @@ dingding_smart:
 - `9`: 高温报警
 - `10`: 声音报警
 
+## 开锁历史记录查看
+
+集成新增 `sensor.{device_name}_unlock_history`（开锁记录）传感器和 `dingding_smart.get_unlock_history` 服务，数据来自官方 App 消息页历史接口 `POST v1/api/user/app/event/time/stamp`。默认只保留开锁记录，包含**用户密码开锁**与**刷卡开锁**。
+
+### 1. 开锁记录传感器
+
+- 实体：`sensor.{device_name}_unlock_history`
+- 状态：最新一条开锁记录摘要，例如 `张三 - 用户密码开锁`、`李四 - 刷卡开锁`
+- 属性：
+  - `records`：最近开锁记录列表（时间、`method`、`method_name`、`user_name`、`message`、`event_guid` 等）
+  - `count`：缓存记录条数（最多 30 条）
+  - `method_counts`：按开锁方式统计，例如 `{"password": 2, "card": 1}`
+  - `last_unlock_time` / `last_unlock_method` / `last_unlock_user`
+  - `updated_at` / `start_time` / `end_time`
+- 启动后自动加载最近 7 天记录；每次收到开锁推送会立即写入缓存，并在 6 秒后回查云端补齐用户名、抓拍图等信息。
+- 手动刷新：在“开发者工具 → 动作”中调用 `homeassistant.update_entity` 并选择该传感器，即可重新拉取最近 24 小时记录。
+
+### 2. 查询开锁历史服务
+
+服务名：`dingding_smart.get_unlock_history`（开发者工具 → 动作 → 叮叮智能: 查看开锁历史，支持返回响应数据）
+
+| 参数 | 类型 | 默认值 | 说明 |
+|------|------|--------|------|
+| `uid` | 字符串 | 全部设备 | 指定门锁设备 UID |
+| `hours` | 整数 | 24 | 查询最近 N 小时（1–720） |
+| `start_time` | 时间戳/字符串 | - | 开始时间（Unix 秒或 ISO 时间），填写后忽略 `hours` |
+| `end_time` | 时间戳/字符串 | 当前时间 | 结束时间 |
+| `limit` | 整数 | 50 | 返回条数上限（1–200） |
+| `only_unlock` | 布尔 | true | 仅返回开锁记录；false 时同时返回关锁/反锁等事件 |
+| `methods` | 列表 | 全部 | 按开锁方式过滤，如 `[password, card]` |
+
+调用示例（自动化 / 脚本）：
+
+```yaml
+action: dingding_smart.get_unlock_history
+data:
+  hours: 24
+  methods:
+    - password
+    - card
+  limit: 20
+response_variable: unlock_history
+```
+
+返回结构：
+
+```json
+{
+  "count": 2,
+  "start_time": 1766500000,
+  "end_time": 1766586400,
+  "records": [
+    {
+      "uid": "device_uid",
+      "device_name": "客厅门锁",
+      "time": "2026-12-26 09:01:00",
+      "time_stamp": 1766710860,
+      "method": "card",
+      "method_name": "刷卡开锁",
+      "user_name": "李四",
+      "message": "李四 - 刷卡开锁",
+      "event_device": "LOCK_PUSH",
+      "event_type": "15",
+      "content": "2",
+      "has_image": true,
+      "img_url": "https://..."
+    }
+  ]
+}
+```
+
+### 3. 仪表盘展示示例
+
+```yaml
+type: markdown
+title: 最近开锁记录
+content: |
+  {% set records = state_attr('sensor.ke_ting_men_suo_kai_suo_ji_lu', 'records') or [] %}
+  {% for r in records[:10] %}
+  - {{ r.time }} · {{ r.method_name }}{% if r.user_name %} · {{ r.user_name }}{% endif %}
+  {% endfor %}
+```
+
 ## 自动化示例
 
 ### 1. 开门时发送通知
@@ -235,7 +340,25 @@ automation:
       - service: notify.mobile_app_your_phone
         data:
           title: "门铃开门通知"
-          message: "检测到开门事件！方式: {{ trigger.event.data.method }}"
+          message: "{{ trigger.event.data.summary or trigger.event.data.method_name or trigger.event.data.method }}"
+```
+
+### 1.1 用户密码 / 刷卡开锁推送通知
+
+```yaml
+automation:
+  - alias: "密码或刷卡开锁通知"
+    trigger:
+      - platform: event
+        event_type: dingding_smart_door_unlock
+    condition:
+      - condition: template
+        value_template: "{{ trigger.event.data.method in ['password', 'card'] }}"
+    action:
+      - service: notify.mobile_app_your_phone
+        data:
+          title: "{{ trigger.event.data.method_name }}"
+          message: "{{ trigger.event.data.summary }}"
 ```
 
 ### 2. 门内开锁时发送通知
@@ -377,6 +500,39 @@ automation:
 
 若云端开锁失败，会回退到原有通道 A（`IVIEWSAVAPIs` TLS:11201，命令 `10001` 登录 → `1000/244` 上报用户名 → `100` 开锁）以及等待门铃唤醒的机制。
 
+### 开锁事件与历史记录解析规则（基于叮叮智能 App 1.6.5.9 解包）
+
+推送 `CMD_PUSH` 的 JSON 包含顶层 `uid / type / guid / other / info / aps(aps2)`；其中 `aps`（或 Base64 编码的 `aps2`）为 `{alert, message, name}`，`info` 为 Base64(JSON) 的 `LockEventInfo`：
+
+```json
+{
+  "user_id": 12,
+  "user_name": "张三",
+  "event_type": "15",
+  "event_device": "LOCK_PUSH",
+  "content": "1",
+  "other": "",
+  "time_stamp": 1766600000
+}
+```
+
+- `event_device = LOCK_PUSH / BLE_PUSH` 时，`event_type` 按**十六进制**解析：
+  - `15`(0x15=21) 开锁，`14`(20) 关锁，`13`(19) 反锁
+  - 开锁时 `content` 按**十六进制**解析：`0` 指纹、`1` 用户密码开锁、`2` 刷卡开锁、`3` 遥控、`4` 钥匙、`5` 瞳孔、`6` 掌静脉、`7` 指静脉、`8` 人脸、`9` App远程、`A` 门内开锁、`B` 组合、`C` 临时密码、`D` 机械钥匙、`E` 掌纹、`F` 虚位密码、`11` 蓝牙、`12` 离线密码
+- `event_device = LOCK`（旧版）时，`event_type` 为十进制字符串：`10` 开锁、`11` 关锁；`content` 为 `00` 指纹、`01` 用户密码、`02` 刷卡、`03` App远程、`04` 钥匙、`05` 人脸
+- 旧版独立推送：`type=2` 指纹开锁、`type=3` 用户密码开锁
+- 历史消息接口 `MessageEntity`：
+  - `type=5`：LockEventInfo 放在 `img` 字段（Base64 JSON）
+  - `type=6`：LockEventInfo 放在 `info` 字段（Base64 JSON），抓拍图地址在 `img`（Base64 URL）
+  - `type=2` 指纹开锁（旧版）、`type=3` 用户密码开锁（旧版）
+- 无结构化 `info` 的 `type=6` 推送回退按 `message/alert` 文案识别（兼容中英文）
+
+历史接口：
+
+- **接口**: `POST https://{region}iot.lancens.com:6448/v1/api/user/app/event/time/stamp`
+- **请求体**: `{"raw_time": 当天0点秒级时间戳, "start_time": 开始秒级时间戳, "end_time": 结束秒级时间戳, "page": 0, "page_number": 50}`
+- **返回**: `data` 为 `MessageEntity` 列表
+
 ### 推送协议
 
 - **协议**: SSL/TLS over TCP
@@ -425,9 +581,11 @@ homeassistant/
 │       ├── binary_sensor.py     # 二进制传感器实体
 │       ├── config_flow.py       # 配置流程
 │       ├── entity.py            # 基础实体
+│       ├── event_rules.py       # 开锁事件/推送/历史消息解析规则（解包规则）
 │       ├── lock.py              # 门锁实体
 │       ├── manifest.json        # 集成清单
-│       ├── sensor.py            # 传感器实体
+│       ├── sensor.py            # 传感器实体（含开锁记录传感器）
+│       ├── services.yaml        # 服务定义（查看开锁历史）
 │       ├── strings.json         # 本地化字符串模板
 │       └── translations/        # 多语言翻译目录
 │           ├── zh-Hans.json     # 简体中文
@@ -448,6 +606,13 @@ homeassistant/
 欢迎提交Issue和Pull Request！
 
 ## 版本历史
+
+### v1.0.42 (2026-12-26)
+- ✅ 开锁状态推送升级：按叮叮智能 App 1.6.5.9 解包规则解析推送 `info`（Base64 `LockEventInfo`），支持 `LOCK_PUSH / BLE_PUSH` 十六进制 `event_type=21` + `content`（`1` 用户密码开锁、`2` 刷卡开锁）与旧版 `LOCK` 事件（`event_type=10`、`content=01/02`），并兼容旧版 `type=2/3` 推送及 `aps/aps2` 字段格式
+- ✅ 开锁事件数据新增 `method_name / user_name / summary / event_device / event_type / content / event_guid / time_stamp` 等字段，门锁实体与“最新开门”传感器同步显示用户密码开锁/刷卡开锁及用户
+- ✅ 新增 `sensor.{device}_unlock_history` 开锁记录传感器：启动加载最近 7 天、推送实时写入、延迟回查云端刷新，属性提供 `records`、`count`、`method_counts` 等
+- ✅ 新增 `dingding_smart.get_unlock_history` 服务（支持响应返回），可按设备、时间范围、条数、开锁方式过滤历史记录，默认包含用户密码开锁和刷卡开锁
+- ✅ 新增 `event_rules.py` 集中维护解包解析规则，补充 `services.yaml` 服务界面
 
 ### v1.0.41 (2026-12-25)
 - ✅ 修复 Token 失效后所有实体变 unavailable 的问题：服务端失效返回 HTTP 400 `{"message":"invalid token"}`，而旧逻辑只识别 `"no token"` / HTTP 401，不会重新登录，导致启动拿不到设备、全部实体不注册
