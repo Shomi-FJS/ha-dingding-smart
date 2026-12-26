@@ -86,6 +86,16 @@ class DingDingLock(DingDingEntity, LockEntity):
             self._cancel_timer.cancel()
             self._cancel_timer = None
 
+    def _mark_remote_unlock(self, source: str) -> None:
+        """标记即将由本集成发起的远程开锁，避免小爱音箱把远程开锁误播报为密码/刷卡"""
+        listener = getattr(self.coordinator, "push_listener", None)
+        marker = getattr(listener, "mark_remote_unlock", None)
+        if callable(marker):
+            try:
+                marker(self._uid, source)
+            except Exception as err:  # pragma: no cover - 防御性兜底
+                _LOGGER.debug("门锁 %s 标记远程开锁失败: %s", self._name, err)
+
     @callback
     def _mark_unlocked(
         self,
@@ -192,6 +202,7 @@ class DingDingLock(DingDingEntity, LockEntity):
 
     async def _execute_channel_a_unlock(self) -> None:
         """门铃唤醒后执行远程开锁：优先云端 HTTP 开锁，失败再走通道A (IVIEWSAVAPIs TLS:11201)"""
+        self._mark_remote_unlock("doorbell_auto")
         try:
             ok, msg = await self.coordinator.api.unlock_device_via_http(self._uid)
             if not ok:
@@ -205,6 +216,7 @@ class DingDingLock(DingDingEntity, LockEntity):
                 _LOGGER.info("门锁 %s 门铃触发自动开锁成功: %s", self._name, msg)
                 self._last_door_call_time = None
                 self._mark_unlocked("门铃自动开锁", msg, "门铃唤醒自动开锁")
+                self._mark_remote_unlock("doorbell_auto_success")
                 self.coordinator.schedule_refresh()
             else:
                 _LOGGER.error("门锁 %s 门铃触发自动开锁失败: %s", self._name, msg)
@@ -287,6 +299,8 @@ class DingDingLock(DingDingEntity, LockEntity):
 
         ok = False
         msg = ""
+        # 巴法云开锁、HA/外部 API 调用 lock.unlock 都会走到这里：先打标抑制窗口
+        self._mark_remote_unlock("ha_lock_unlock")
         try:
             ok, msg = await self.coordinator.api.unlock_device_via_http(self._uid)
             if not ok and recently_called:
@@ -309,6 +323,8 @@ class DingDingLock(DingDingEntity, LockEntity):
             _LOGGER.info("门锁 %s 远程开锁成功: %s", self._name, msg)
             self._last_door_call_time = None
             self._mark_unlocked("远程开锁", msg, "云端开锁")
+            # 请求耗时后重新打标，确保云端稍后回推的远程开锁事件仍处于抑制窗口内
+            self._mark_remote_unlock("ha_lock_unlock_success")
             self.coordinator.schedule_refresh()
             return
 

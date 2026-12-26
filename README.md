@@ -9,6 +9,7 @@
 - ✅ 实时推送监听（基于SSL/TLS）
 - ✅ 开锁状态推送（结构化解析用户密码开锁、刷卡开锁、指纹、人脸、临时密码等）
 - ✅ 开锁历史记录查看（开锁记录传感器 + `dingding_smart.get_unlock_history` 服务）
+- ✅ 用户密码 / 刷卡开锁实时推送到局域网小爱音箱（`POST http://192.168.1.2:8765/lock-event`，自动排除 App / 巴法云 / API 远程开锁）
 - ✅ 门铃呼叫通知
 - ✅ 设备在线/离线状态
 - ✅ 多种报警事件（PIR移动侦测、低电量、温度报警等）
@@ -326,6 +327,31 @@ content: |
   {% endfor %}
 ```
 
+## 局域网小爱音箱开锁播报
+
+当门锁收到**用户密码开锁**（`method=password`）或**刷卡开锁**（`method=card`）的实时推送时，集成会立即向局域网小爱音箱的 `LockEventServer` 发送一条开锁事件，由音箱播放“开锁”语音（接口说明见 `D:\a\mico-ha\home-assistant\lock-event-api.md`）。
+
+- 推送地址：`POST http://192.168.1.2:8765/lock-event`（JSON，读取超时 5 秒）
+- 请求体示例：
+
+```json
+{
+  "state": "unlocked",
+  "method": "password",
+  "lock": "我家的智能锁",
+  "ts": 1798268603,
+  "event": "unlock",
+  "message": "用户密码开锁 - 张三"
+}
+```
+
+- 仅 `method` 为 `password`（用户密码）或 `card`（刷卡）的开锁事件会触发推送；指纹、人脸、临时密码、离线密码、指纹/掌静脉等不会播报
+- **不播报远程开锁**：
+  - App 远程开锁（`app_remote` / 推送 `event_type=33` 等）按开锁方式直接过滤
+  - 巴法云开锁、HA / 外部 API 调用 `lock.unlock`、门铃唤醒自动开锁都走 `DingDingLock.async_unlock` / `_execute_channel_a_unlock`，发起时会打标并在 30 秒抑制窗口内忽略可能回推的远程开锁事件
+- 同一事件（按 `event_guid` 或 `uid + method + time_stamp`）60 秒内只推送一次，避免重复播报
+- 推送使用异步任务，不阻塞 HA 事件循环；网络失败/超时仅记录日志，不影响开锁事件与历史记录
+
 ## 自动化示例
 
 ### 1. 开门时发送通知
@@ -606,6 +632,12 @@ homeassistant/
 欢迎提交Issue和Pull Request！
 
 ## 版本历史
+
+### v1.0.43 (2026-12-26)
+- ✅ 用户密码/刷卡开锁实时推送小爱音箱：收到 `dingding_smart_door_unlock` 实时推送后立即 `POST http://192.168.1.2:8765/lock-event`（`state=unlocked`、`method=password/card`、`lock`、`ts`、`event=unlock`）
+- ✅ 严格只播报用户密码开锁与刷卡开锁：App 远程开锁（`app_remote`）及其他开锁方式直接过滤
+- ✅ 排除巴法云开锁、HA/外部 API 调用 `lock.unlock` 及门铃自动开锁：在 `DingDingLock.async_unlock` / `_execute_channel_a_unlock` 发起远程开锁时打标，30 秒抑制窗口内忽略可能回推的事件
+- ✅ 同一事件 60 秒去重，异步推送 5 秒超时，不阻塞 HA 事件循环；新增 `lock_event_push.py`
 
 ### v1.0.42 (2026-12-26)
 - ✅ 开锁状态推送升级：按叮叮智能 App 1.6.5.9 解包规则解析推送 `info`（Base64 `LockEventInfo`），支持 `LOCK_PUSH / BLE_PUSH` 十六进制 `event_type=21` + `content`（`1` 用户密码开锁、`2` 刷卡开锁）与旧版 `LOCK` 事件（`event_type=10`、`content=01/02`），并兼容旧版 `type=2/3` 推送及 `aps/aps2` 字段格式

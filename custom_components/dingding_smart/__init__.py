@@ -50,6 +50,7 @@ from .event_rules import (
     parse_push_event,
     record_from_push_event,
 )
+from .lock_event_push import MicoLockEventNotifier
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -960,9 +961,22 @@ class PushListener:
         self._stop_event = threading.Event()
         self._ssl_context = self._create_ssl_context()
         self._bind_completed = False
+        self._lock_event_notifier = MicoLockEventNotifier(hass)
 
         # 生成注册信息
         self._register_info = self._get_register_info()
+
+    def _get_lock_event_notifier(self) -> MicoLockEventNotifier:
+        """获取小爱音箱推送器（兼容测试中通过 __new__ 构造的实例）"""
+        notifier = getattr(self, "_lock_event_notifier", None)
+        if notifier is None:
+            notifier = MicoLockEventNotifier(self.hass)
+            self._lock_event_notifier = notifier
+        return notifier
+
+    def mark_remote_unlock(self, uid: Optional[str] = None, source: str = "ha") -> None:
+        """标记本集成发起的远程开锁（巴法云/HA API/门铃自动开锁），用于抑制音箱误播报"""
+        self._get_lock_event_notifier().mark_remote_unlock(uid or self.device_uid, source)
 
     def _create_ssl_context(self):
         """创建自定义SSL安全上下文"""
@@ -1337,6 +1351,9 @@ class PushListener:
             }
             _LOGGER.info("触发开锁事件: %s (%s)", EVENT_DOOR_UNLOCK, summary)
             self._fire_event(EVENT_DOOR_UNLOCK, event_data)
+
+            # 用户密码/刷卡开锁立即推送到局域网小爱音箱；App 远程、巴法云/API 远程开锁已过滤/抑制
+            self._get_lock_event_notifier().push_unlock_event(event_data)
             return
 
         # 2) 结构化事件判定为关锁/反锁
