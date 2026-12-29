@@ -348,9 +348,9 @@ content: |
 - 仅 `method` 为 `password`（用户密码）或 `card`（刷卡）的开锁事件会触发推送；指纹、人脸、临时密码、离线密码、指纹/掌静脉等不会播报
 - **不播报远程开锁**：
   - App 远程开锁（`app_remote` / 推送 `event_type=33` 等）按开锁方式直接过滤
-  - 巴法云开锁、HA / 外部 API 调用 `lock.unlock`、门铃唤醒自动开锁都走 `DingDingLock.async_unlock` / `_execute_channel_a_unlock`，发起时会打标并在 30 秒抑制窗口内忽略可能回推的远程开锁事件
-- 同一事件（按 `event_guid` 或 `uid + method + time_stamp`）60 秒内只推送一次，避免重复播报
-- 推送使用异步任务，不阻塞 HA 事件循环；网络失败/超时仅记录日志，不影响开锁事件与历史记录
+  - 巴法云开锁、HA / 外部 API 调用 `lock.unlock`、门铃唤醒自动开锁都走 `DingDingLock.async_unlock` / `_execute_channel_a_unlock`，发起时会打标并在 5 秒抑制窗口内忽略可能回推的远程开锁事件（远程事件本身也会按 `method` 过滤）
+- 同一事件（按 `event_guid` 或 `uid + method + time_stamp`）60 秒内只推送一次，避免重复播报；发送失败不会占用去重缓存，便于回推或重试
+- 推送复用同一个异步 HTTP 会话，不阻塞 HA 事件循环；建连类瞬时失败自动快速重试（最多 3 次），HTTP 5xx 也会重试，请求超时后不盲目重发以免重复播报
 
 ## 自动化示例
 
@@ -632,6 +632,13 @@ homeassistant/
 欢迎提交Issue和Pull Request！
 
 ## 版本历史
+
+### v1.0.44 (2026-12-30)
+- ✅ 修复推送监听重连后新 `push_token` 不重新绑定导致云推送丢失：记录当前已绑定的 token，每次重连/收到新 token 都重新绑定，绑定失败自动重试
+- ✅ 修复推送连接空闲 130 秒读取超时被当作断线的问题：`socket.timeout` 正确交给心跳逻辑，保持长连接不再周期性断开重连
+- ✅ 修复发送心跳失败路径的锁重入死锁（持锁调用 `_disconnect`）导致的推送线程永久卡死
+- ✅ 修复连接失败时 SSLSocket 泄漏及重连前旧连接未关闭的问题
+- ✅ 优化小爱音箱开锁推送：复用 HTTP 会话、建连失败与 HTTP 5xx 快速重试、发送失败释放去重缓存、远程开锁抑制窗口缩短为 5 秒（远程事件仍按 method 过滤）
 
 ### v1.0.43 (2026-12-26)
 - ✅ 用户密码/刷卡开锁实时推送小爱音箱：收到 `dingding_smart_door_unlock` 实时推送后立即 `POST http://192.168.1.2:8765/lock-event`（`state=unlocked`、`method=password/card`、`lock`、`ts`、`event=unlock`）

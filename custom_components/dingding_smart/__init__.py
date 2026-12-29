@@ -961,6 +961,7 @@ class PushListener:
         self._stop_event = threading.Event()
         self._ssl_context = self._create_ssl_context()
         self._bind_completed = False
+        self._bound_push_token: Optional[str] = None
         self._lock_event_notifier = MicoLockEventNotifier(hass)
 
         # 生成注册信息
@@ -1063,6 +1064,14 @@ class PushListener:
         if self._push_thread:
             self._push_thread.join(timeout=5)
 
+        notifier = getattr(self, "_lock_event_notifier", None)
+        close_notifier = getattr(notifier, "async_close", None)
+        if callable(close_notifier):
+            try:
+                await close_notifier()
+            except Exception as err:  # pragma: no cover - 卸载兜底
+                _LOGGER.debug("关闭小爱音箱推送器失败: %s", err)
+
         _LOGGER.info("推送监听器已停止")
 
     def _push_loop(self):
@@ -1097,6 +1106,11 @@ class PushListener:
 
                 # 主消息循环
                 self._message_loop()
+                # 消息循环退出（服务端关闭/超时/异常）后主动清理旧连接，
+                # 稍作停顿再重连，避免旧 socket 泄漏或高频重连
+                self._disconnect()
+                if not self._stop_event.is_set():
+                    time.sleep(1)
 
             except Exception as e:
                 _LOGGER.error("推送循环异常: %s", e)
@@ -1112,20 +1126,36 @@ class PushListener:
     def _connect(self) -> bool:
         """连接到推送服务器"""
         client_socket = None
+        ssl_socket = None
         try:
             _LOGGER.info("连接到推送服务器: %s:%d", self.push_host, self.push_port)
 
             client_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
             client_socket.settimeout(10)
 
-            # 创建SSL socket
-            self._ssl_socket = self._ssl_context.wrap_socket(
+            # 创建SSL socket（成功后所有权转移给 ssl_socket，失败时统一在 finally 关闭）
+            ssl_socket = self._ssl_context.wrap_socket(
                 client_socket, server_hostname=self.push_host
             )
+            client_socket = None
 
             # 建立连接
-            self._ssl_socket.connect((self.push_host, self.push_port))
-            self._ssl_socket.settimeout(130)
+            ssl_socket.connect((self.push_host, self.push_port))
+            ssl_socket.settimeout(130)
+
+            # 新连接需要重新绑定该连接下发的新 push_token
+            old_socket = None
+            with self._socket_lock:
+                old_socket = self._ssl_socket
+                self._ssl_socket = ssl_socket
+                self._bind_completed = False
+                self._bound_push_token = None
+            ssl_socket = None
+            if old_socket is not None:
+                try:
+                    old_socket.close()
+                except Exception:
+                    pass
 
             _LOGGER.info("已连接到推送服务器")
             return True
@@ -1140,22 +1170,34 @@ class PushListener:
             _LOGGER.error("连接异常: %s", e)
             return False
         finally:
-            # 如果连接失败，确保关闭客户端socket
-            if client_socket and not self._ssl_socket:
+            # 连接失败时关闭尚未交给 self._ssl_socket 的 socket，避免泄漏
+            if ssl_socket is not None:
+                try:
+                    ssl_socket.close()
+                except Exception:
+                    pass
+            if client_socket is not None:
                 try:
                     client_socket.close()
-                except:
+                except Exception:
                     pass
+
+    def _close_socket_locked(self):
+        """在已持有 _socket_lock 的情况下关闭连接并重置绑定状态"""
+        sock = self._ssl_socket
+        self._ssl_socket = None
+        self._bind_completed = False
+        self._bound_push_token = None
+        if sock:
+            try:
+                sock.close()
+            except Exception:
+                pass
 
     def _disconnect(self):
         """断开连接"""
         with self._socket_lock:
-            if self._ssl_socket:
-                try:
-                    self._ssl_socket.close()
-                except:
-                    pass
-                self._ssl_socket = None
+            self._close_socket_locked()
 
         _LOGGER.info("已断开连接")
 
@@ -1245,15 +1287,29 @@ class PushListener:
                 _LOGGER.info("收到CMD_TOKEN命令")
                 token_data = json.loads(data.decode("utf-8"))
                 _LOGGER.debug("Token数据: %s", token_data)
-                token = token_data.get(self.FLAG_PUSH_CLIENT_TOKEN, "")
+                token = str(token_data.get(self.FLAG_PUSH_CLIENT_TOKEN, "") or "")
+                if not token:
+                    _LOGGER.warning("推送服务器返回空token，跳过绑定")
+                    return
                 self.push_token = token
                 _LOGGER.info("收到token: %s", token)
-                
-                # 收到token后，绑定到服务器
-                asyncio.run_coroutine_threadsafe(
-                    self._bind_push_token(),
-                    self.hass.loop
-                )
+
+                # 每次重连都会拿到新的 push_token，必须重新绑定到账号，
+                # 否则后续云端推送不会下发到这个连接
+                if token != self._bound_push_token:
+                    self._bind_completed = False
+                    future = asyncio.run_coroutine_threadsafe(
+                        self._bind_push_token(token),
+                        self.hass.loop
+                    )
+
+                    def _log_bind_result(fut):
+                        try:
+                            fut.result()
+                        except Exception as err:  # pragma: no cover - 防御性日志
+                            _LOGGER.error("绑定推送Token任务异常: %s", err)
+
+                    future.add_done_callback(_log_bind_result)
 
             elif cmd == self.CMD_PUSH:
                 _LOGGER.info("收到CMD_PUSH命令")
@@ -1437,51 +1493,63 @@ class PushListener:
         self.hass.bus.async_fire(event_type, event_data)
         _LOGGER.debug("触发事件: %s, 数据: %s", event_type, event_data)
 
-    async def _bind_push_token(self):
-        """绑定推送Token到服务器"""
-        if self._bind_completed:
-            return
-        
-        if not self.push_token:
+    async def _bind_push_token(self, token: Optional[str] = None) -> bool:
+        """绑定推送Token到服务器（每次重连拿到新 Token 后都要重新绑定）"""
+        token = str(token or self.push_token or "")
+        if not token:
             _LOGGER.warning("没有可用的push_token，无法绑定")
-            return
+            return False
+        if self._bind_completed and self._bound_push_token == token:
+            return True
 
-        try:
-            _LOGGER.info("开始绑定推送Token到服务器")
-            
-            # 步骤1: 登录获取http_token
-            if not self.api.token:
-                await self.api.login()
-            
-            self.http_token = self.api.token
-            if not self.http_token:
-                _LOGGER.error("登录失败，无法获取http_token")
-                return
+        _LOGGER.info("开始绑定推送Token到服务器")
+        attempts = 3
+        for attempt in range(1, attempts + 1):
+            if token != self.push_token:
+                _LOGGER.info("推送Token已更新，跳过旧Token的绑定")
+                return False
+            try:
+                # 步骤1: 登录获取http_token
+                if not self.api.token:
+                    await self.api.login()
 
-            _LOGGER.info("登录成功，获取到http_token")
+                self.http_token = self.api.token
+                if not self.http_token:
+                    _LOGGER.error("登录失败，无法获取http_token")
+                else:
+                    _LOGGER.info("登录成功，获取到http_token")
 
-            # 步骤2: 绑定来电推送token
-            call_success = await self._bind_call_push_token()
-            if not call_success:
-                _LOGGER.error("绑定来电推送token失败，停止绑定流程")
-                return
+                    # 步骤2: 绑定来电推送token
+                    call_success = await self._bind_call_push_token(token)
+                    if not call_success:
+                        _LOGGER.error("绑定来电推送token失败，停止绑定流程")
+                    else:
+                        # 步骤3: 绑定消息推送token
+                        notify_success = await self._bind_notify_push_token(token)
+                        if not notify_success:
+                            _LOGGER.error("绑定消息推送token失败，停止绑定流程")
+                        elif token != self.push_token:
+                            _LOGGER.info("绑定完成前推送Token已更新，等待新Token绑定")
+                            return False
+                        else:
+                            self._bound_push_token = token
+                            self._bind_completed = True
+                            _LOGGER.info("推送Token绑定完成")
+                            return True
+            except Exception as e:
+                _LOGGER.error("绑定推送Token失败: %s", e)
 
-            # 步骤3: 绑定消息推送token
-            notify_success = await self._bind_notify_push_token()
-            if not notify_success:
-                _LOGGER.error("绑定消息推送token失败，停止绑定流程")
-                return
+            if attempt < attempts:
+                delay = min(2.0 * attempt, 5.0)
+                _LOGGER.warning("绑定推送Token失败，%s秒后重试 (%s/%s)", delay, attempt, attempts)
+                await asyncio.sleep(delay)
+        return False
 
-            self._bind_completed = True
-            _LOGGER.info("推送Token绑定完成")
-
-        except Exception as e:
-            _LOGGER.error("绑定推送Token失败: %s", e)
-
-    async def _bind_call_push_token(self):
+    async def _bind_call_push_token(self, token: Optional[str] = None):
         """绑定来电推送token"""
-        if not self.http_token or not self.push_token:
-            return
+        push_token = str(token or self.push_token or "")
+        if not self.http_token or not push_token:
+            return False
 
         url = f"{self.api.api_host}v1/api/user/token"
         
@@ -1495,7 +1563,7 @@ class PushListener:
         }
 
         data = {
-            "push_token": self.push_token,
+            "push_token": push_token,
             "push_platform": "android",
             "language": "zh",
             "os_token": "",
@@ -1516,10 +1584,11 @@ class PushListener:
             _LOGGER.error("绑定来电推送token异常: %s", e)
             return False
 
-    async def _bind_notify_push_token(self):
+    async def _bind_notify_push_token(self, token: Optional[str] = None):
         """绑定消息推送token"""
-        if not self.http_token or not self.push_token:
-            return
+        push_token = str(token or self.push_token or "")
+        if not self.http_token or not push_token:
+            return False
 
         url = f"{self.api.api_host}v1/api/user/message/token"
         
@@ -1533,7 +1602,7 @@ class PushListener:
         }
 
         data = {
-            "push_token": self.push_token,
+            "push_token": push_token,
             "push_platform": "android",
             "language": "zh",
             "os_token": "",
@@ -1556,25 +1625,29 @@ class PushListener:
 
     def _send_message(self, cmd: int, data: bytes) -> bool:
         """发送消息到服务器"""
+        error: Optional[Exception] = None
         with self._socket_lock:
-            if not self._ssl_socket:
+            sock = self._ssl_socket
+            if not sock:
                 _LOGGER.debug("无法发送消息: 连接未建立")
                 return False
 
             try:
                 # 构造消息头（小端序）
                 header = struct.pack("<II", cmd, len(data))
-                self._ssl_socket.sendall(header + data)
+                sock.sendall(header + data)
                 _LOGGER.debug("发送命令: %d, 长度: %d", cmd, len(data))
                 return True
-            except (OSError, BrokenPipeError, ConnectionResetError, ssl.SSLError) as e:
-                _LOGGER.error("发送失败: %s", e)
-                self._disconnect()
-                return False
             except Exception as e:
-                _LOGGER.error("发送消息时发生未知错误: %s", e)
-                self._disconnect()
-                return False
+                # 不能在持有 _socket_lock 时调用 _disconnect（会重复获取同一把锁导致死锁）
+                error = e
+
+        if isinstance(error, (OSError, ssl.SSLError)):
+            _LOGGER.error("发送失败: %s", error)
+        else:
+            _LOGGER.error("发送消息时发生未知错误: %s", error)
+        self._disconnect()
+        return False
 
     def _send_heartbeat(self) -> bool:
         """发送心跳包"""
@@ -1584,21 +1657,23 @@ class PushListener:
         """接收指定长度的数据"""
         data = b""
         while len(data) < length:
+            sock = self._ssl_socket
+            if sock is None:
+                return None
             try:
-                chunk = self._ssl_socket.recv(length - len(data))
+                chunk = sock.recv(length - len(data))
                 if not chunk:
                     _LOGGER.warning("接收数据时连接关闭")
                     return None
                 data += chunk
+            except socket.timeout:
+                # 交给 _message_loop 处理：发送心跳并保持连接，不能当成断线
+                raise
             except OSError as e:
                 if e.errno == 9:
                     _LOGGER.warning("文件描述符错误，连接已关闭")
                 else:
                     _LOGGER.error("接收数据失败: %s", e)
-                self._disconnect()
-                return None
-            except (BrokenPipeError, ConnectionResetError, ssl.SSLError) as e:
-                _LOGGER.error("接收数据失败: %s", e)
                 self._disconnect()
                 return None
             except Exception as e:
